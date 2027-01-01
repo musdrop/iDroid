@@ -322,8 +322,9 @@ typedef struct Command {
     uint32_t nframebuffers, capframebuffers;
 } Command;
 
-#define FB_CACHE_BUCKETS 256
-#define FB_CACHE_MAX 1024
+#define PASS_BUCKETS 256
+#define FB_CACHE_BUCKETS 512
+#define FB_CACHE_MAX 4096
 
 typedef struct FbEntry {
     struct FbEntry* next;
@@ -339,7 +340,7 @@ typedef struct Device {
     PFN_vkGetDeviceProcAddr gdpa;
     pthread_mutex_t lock;
     Map passes;  // key hash -> RenderPassEntry list
-    struct PassEntry* pass_list;
+    struct PassEntry* pass_buckets[PASS_BUCKETS];
     FbEntry* fb_buckets[FB_CACHE_BUCKETS];
     uint32_t fb_count;
     int workgroup_zero;  // VK_KHR_zero_initialize_workgroup_memory enabled on the driver
@@ -1100,9 +1101,18 @@ typedef struct {
     } ds;
 } PassKey;
 
+static uint32_t pass_key_bucket(const PassKey* k) {
+    const uint32_t* w = (const uint32_t*)k;
+    const size_t n = sizeof(*k) / sizeof(uint32_t);
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < n; i++) h = (h ^ w[i]) * 0x100000001b3ull;
+    return (uint32_t)(hash64(h) & (PASS_BUCKETS - 1));
+}
+
 static PassEntry* pass_for(Device* d, const PassKey* k) {
+    const uint32_t b = pass_key_bucket(k);
     pthread_mutex_lock(&d->lock);
-    for (PassEntry* e = d->pass_list; e; e = e->next)
+    for (PassEntry* e = d->pass_buckets[b]; e; e = e->next)
         if (!memcmp(e->key, k, sizeof *k)) {
             pthread_mutex_unlock(&d->lock);
             return e;
@@ -1193,8 +1203,8 @@ static PassEntry* pass_for(Device* d, const PassKey* k) {
         e->len = sizeof *k;
         e->pass = pass;
         pthread_mutex_init(&e->recording, NULL);
-        e->next = d->pass_list;
-        d->pass_list = e;
+        e->next = d->pass_buckets[b];
+        d->pass_buckets[b] = e;
     }
     pthread_mutex_unlock(&d->lock);
     return e;

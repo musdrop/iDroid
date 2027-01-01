@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: musdrop <musdrop@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 01:54:41 +0800
+Subject: [PATCH] Runtime: skip Adreno fetch splits on Maleoon
+
+Huawei Maleoon 910 (vendor_id 0x19e5) natively orders overlapping primitives and consecutive in-place reads within an own-inputs subpass even though Vulkan 1.2 lacks VK_EXT_rasterization_order_attachment_access.
+
+Skip the Adreno 750 per-triangle/per-instance draw splits, whole-pass restarts, and redundant barriers between consecutive in-place reads on Huawei Maleoon while keeping the load-to-first-read barrier and after-ordinary-draw barriers intact and sending no unadvertised extension flags to the HVGR driver.
+
+Upstream-Status: Inappropriate [device workaround]
+Signed-off-by: musdrop <musdrop@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs         | 8 ++++++++
+ crates/metal2vulkan-runtime/src/render_encoder.rs | 9 +++++++--
+ 2 files changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index b14acdbf225315b31dc0291f999a2784af7a5698..19c48197ddc9320782a7a1a9caa0daf5368a4004 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -350,6 +350,13 @@ pub(crate) struct Core {
+     /// flag costs Mali's fine meshes nothing measurable (iOS's Mercury wallpaper), where
+     /// Qualcomm's driver serializes them (#1613), so it stays off there.
+     pub(crate) raster_order_all: bool,
++    /// Huawei Maleoon 910 (endor_id == 0x19e5) orders overlapping primitives and
++    /// consecutive in-place reads in hardware inside an own-inputs subpass even without
++    /// advertising VK_EXT_rasterization_order_attachment_access. Skip the Adreno 750
++    /// per-triangle/per-instance draw splits, render-pass restarts, and redundant barriers
++    /// between consecutive in-place reads while keeping load-to-first-read and
++    /// after-ordinary-draw barriers intact and sending no unadvertised extension flags.
++    pub(crate) maleoon_ordered_in_place: bool,
+     /// `core.shader_clip_distance` enabled on this device: required for the render encoder's
+     /// depth-range folding twin (`render_encoder.rs`).
+     pub(crate) shader_clip_distance: bool,
+@@ -1262,6 +1269,7 @@ impl Device {
+             loop_enable,
+             avoid_multisample_tile_read,
+             raster_order_all: capabilities.raster_order && arm_proprietary,
++            maleoon_ordered_in_place: !capabilities.raster_order && properties.vendor_id == 0x19e5,
+             shader_clip_distance: capabilities.features.core.shader_clip_distance == vk::TRUE,
+             multi_viewport: capabilities.features.core.multi_viewport == vk::TRUE,
+             render_passes,
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 11dee8b81fab9015036cfc8fd14201a7c563975e..75a2f31addfadb423b6be53e8eec52cf695f9665 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -6764,6 +6764,7 @@ impl RenderCommandEncoder {
+         // Skip draws whose shaders can observe the split or whose results prevent it.
+         let separate_fetches = self.own_inputs()
+             && !self.core.capabilities.raster_order
++            && !self.core.maleoon_ordered_in_place
+             && self.pass.samples == vk::SampleCountFlags::TYPE_1
+             && !self.results.open()
+             && (!draws.in_place_colors.is_empty() || !draws.fetched.is_empty())
+@@ -7360,7 +7361,8 @@ impl RenderCommandEncoder {
+                 || self.in_place.reads_any(self.cleared)
+                 || self.in_place.colors & self.unordered != 0;
+             self.in_place_first_pending = false;
+-            let every = !self.core.capabilities.raster_order
++            let every = (!self.core.capabilities.raster_order
++                && !self.core.maleoon_ordered_in_place)
+                 || self
+                     .core
+                     .has_bug(crate::floor::DriverBug::InputAttachmentReads);
+@@ -7373,7 +7375,10 @@ impl RenderCommandEncoder {
+             // Where the device orders reads in place, only a pipeline that reads input attachments
+             // takes the flag, and an execution's commands may each set a pipeline of their own.
+             // Where it does not, no pipeline takes it.
+-            let flagged = self.core.capabilities.raster_order && inputs && !commands;
++            let flagged = (self.core.capabilities.raster_order
++                || self.core.maleoon_ordered_in_place)
++                && inputs
++                && !commands;
+             if self.keeps_unordered && !flagged {
+                 self.unordered |= written;
+             }
