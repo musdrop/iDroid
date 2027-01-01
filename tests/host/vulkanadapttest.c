@@ -559,7 +559,10 @@ int main(void) {
     assert(verified_maleoon_910_driver(&ok_maleoon) == 0);
     VkPhysicalDeviceProperties other_m910_drv = ok_m910;
     other_m910_drv.driverVersion = 0x761b4090u;
-    assert(verified_maleoon_910_driver(&other_m910_drv) == 0);
+    assert(verified_maleoon_910_driver(&other_m910_drv) == 1);
+    VkPhysicalDeviceProperties other_m910_vendor = ok_m910;
+    other_m910_vendor.vendorID = 0x13B5;
+    assert(verified_maleoon_910_driver(&other_m910_vendor) == 0);
 
     // Maleoon 910 BDA uvec2<->ptr and uvec2<->u64 OpBitcast lowering
     {

@@ -2944,10 +2944,10 @@ static int verified_maleoon_driver(const VkPhysicalDeviceProperties* props) {
 // arithmetic in SPIR-V without advertising shaderInt64, rejects OpCapability *ArrayDynamicIndexing
 // (28..31) like Maleoon 920, and lacks Vulkan 1.3 extension equivalents for line rasterization,
 // subgroup size control, image robustness, pipeline cache control, and demote-to-helper.
+// Match all HiSilicon Maleoon 910 Vulkan 1.2 builds (not just 0x761b408f).
 static int verified_maleoon_910_driver(const VkPhysicalDeviceProperties* props) {
     return props->vendorID == 0x19e5 /* Huawei/HiSilicon */ &&
-           strcmp(props->deviceName, "Maleoon 910") == 0 &&
-           props->driverVersion == 0x761b408fu;
+           strcmp(props->deviceName, "Maleoon 910") == 0;
 }
 
 // The adapter relies on Vulkan 1.1 core queries. Leave newer APIs and other variants alone.
@@ -3001,8 +3001,9 @@ static Physical* learn_physical(Instance* in, VkPhysicalDevice pd) {
             p->emulate_subgroup_ctrl, p->emulate_cache_ctrl, p->emulate_robust_image);
     }
     if (p->adapted)
-        say("%s: Vulkan %u.%u.%u, shown as 1.3", props.deviceName, VK_API_VERSION_MAJOR(p->api),
-            VK_API_VERSION_MINOR(p->api), VK_API_VERSION_PATCH(p->api));
+        say("%s: Vulkan %u.%u.%u (vendor 0x%x, driver 0x%x), shown as 1.3", props.deviceName,
+            VK_API_VERSION_MAJOR(p->api), VK_API_VERSION_MINOR(p->api),
+            VK_API_VERSION_PATCH(p->api), props.vendorID, props.driverVersion);
     map_put(&physicals, H(pd), p);
     return p;
 }
