@@ -252,6 +252,8 @@ typedef struct Physical {
     int strip_dyn_index_caps;  // strip OpCapability *ArrayDynamicIndexing (28..31) in SPIR-V
     int np_interp_offset;      // lower InterpolateAtOffset of NoPerspective inputs in SPIR-V
     int lower_bitcast_i64_v2;  // lower OpBitcast between uvec2/ivec2 and uint64/int64 in SPIR-V
+    int collapse_psb_ac;       // collapse chained OpAccessChain on PhysicalStorageBuffer pointers
+    int lower_bitcast_half;    // lower OpBitcast v4half(v2uint)+OpFConvert v4float to UnpackHalf2x16
     int emulate_subgroup_ctrl; // advertise subgroupSizeControl + computeFullSubgroups, strip stage flags
     int emulate_cache_ctrl;    // advertise pipelineCreationCacheControl, strip create flags
     int emulate_robust_image;  // verified hardware robustImageAccess on Maleoon 910 (0x761b408f)
@@ -320,6 +322,17 @@ typedef struct Command {
     uint32_t nframebuffers, capframebuffers;
 } Command;
 
+#define FB_CACHE_BUCKETS 256
+#define FB_CACHE_MAX 1024
+
+typedef struct FbEntry {
+    struct FbEntry* next;
+    VkRenderPass pass;
+    uint32_t width, height, layers, count;
+    VkImageView views[18];
+    VkFramebuffer fb;
+} FbEntry;
+
 typedef struct Device {
     VkDevice handle;
     Physical* physical;
@@ -327,6 +340,8 @@ typedef struct Device {
     pthread_mutex_t lock;
     Map passes;  // key hash -> RenderPassEntry list
     struct PassEntry* pass_list;
+    FbEntry* fb_buckets[FB_CACHE_BUCKETS];
+    uint32_t fb_count;
     int workgroup_zero;  // VK_KHR_zero_initialize_workgroup_memory enabled on the driver
     VkPipelineCache pipe_cache;  // shared cache for deferred extended-dynamic-state variants
     int coalesce_uds;            // Maleoon 910: defer & merge small image/sampler UDS writes
@@ -359,6 +374,8 @@ typedef struct PassEntry {
 typedef struct {
     VkFormat format;
     VkSampleCountFlagBits samples;
+    uint32_t width, height;
+    uint32_t fb_refs;  // cached FbEntry slots referencing this view (guarded by Device::lock)
 } ImageFacts;
 
 static PFN_vkGetInstanceProcAddr next_gipa;
@@ -956,6 +973,9 @@ static VkResult VKAPI_CALL CreateImage(VkDevice dev, const VkImageCreateInfo* in
         ImageFacts* f = malloc(sizeof *f);
         f->format = info->format;
         f->samples = info->samples;
+        f->width = info->extent.width;
+        f->height = info->extent.height;
+        f->fb_refs = 0;
         map_put(&images, H(*out), f);
     }
     return r;
@@ -974,16 +994,33 @@ static VkResult VKAPI_CALL CreateImageView(VkDevice dev, const VkImageViewCreate
         ImageFacts* of = map_get(&images, H(info->image));
         f->format = info->format;
         f->samples = of ? of->samples : VK_SAMPLE_COUNT_1_BIT;
+        if (of) {
+            uint32_t mip = info->subresourceRange.baseMipLevel;
+            uint32_t w = mip < 32 ? (of->width >> mip) : 0;
+            uint32_t h = mip < 32 ? (of->height >> mip) : 0;
+            f->width = w ? w : 1;
+            f->height = h ? h : 1;
+        } else {
+            f->width = 0;
+            f->height = 0;
+        }
+        f->fb_refs = 0;
         map_put(&views, H(*out), f);
     }
     return r;
 }
 
+static void fb_cache_evict_view(Device* d, VkImageView v);
+
 static void VKAPI_CALL DestroyImageView(VkDevice dev, VkImageView v,
                                         const VkAllocationCallbacks* a) {
     Device* d = device_of(dev);
     flush_uds_if_view(d, v);
-    free(map_take(&views, H(v)));
+    ImageFacts* f = map_take(&views, H(v));
+    if (f) {
+        if (f->fb_refs) fb_cache_evict_view(d, v);
+        free(f);
+    }
     d->DestroyImageView(dev, v, a);
 }
 
@@ -1205,6 +1242,117 @@ static void drop_framebuffers(Command* c) {
     c->nframebuffers = 0;
 }
 
+static uint64_t fb_hash(VkRenderPass pass, uint32_t w, uint32_t h, uint32_t layers,
+                        uint32_t n, const VkImageView* views_arr) {
+    uint64_t x = hash64(H(pass));
+    x ^= hash64(((uint64_t)w << 32) | h);
+    x ^= hash64(((uint64_t)layers << 32) | n);
+    for (uint32_t i = 0; i < n; i++) x = hash64(x ^ hash64(H(views_arr[i]) + i * 0x9e3779b9u));
+    return x;
+}
+
+static void fb_cache_evict_view(Device* d, VkImageView v) {
+    VkFramebuffer local_dead[32];
+    VkFramebuffer* dead = local_dead;
+    uint32_t ndead = 0, capdead = 32;
+    pthread_mutex_lock(&d->lock);
+    for (uint32_t b = 0; b < FB_CACHE_BUCKETS && d->fb_count; b++) {
+        FbEntry** pp = &d->fb_buckets[b];
+        while (*pp) {
+            FbEntry* fe = *pp;
+            int hit = 0;
+            for (uint32_t i = 0; i < fe->count; i++) {
+                if (fe->views[i] == v) {
+                    hit = 1;
+                    break;
+                }
+            }
+            if (!hit) {
+                pp = &fe->next;
+                continue;
+            }
+            *pp = fe->next;
+            d->fb_count--;
+            for (uint32_t i = 0; i < fe->count; i++) {
+                if (fe->views[i] == v) continue;
+                ImageFacts* other = map_get(&views, H(fe->views[i]));
+                if (other && other->fb_refs) other->fb_refs--;
+            }
+            if (ndead == capdead) {
+                uint32_t ncap = capdead * 2;
+                VkFramebuffer* grown = malloc(ncap * sizeof *grown);
+                memcpy(grown, dead, ndead * sizeof *grown);
+                if (dead != local_dead) free(dead);
+                dead = grown;
+                capdead = ncap;
+            }
+            dead[ndead++] = fe->fb;
+            free(fe);
+        }
+    }
+    pthread_mutex_unlock(&d->lock);
+    for (uint32_t i = 0; i < ndead; i++) d->DestroyFramebuffer(d->handle, dead[i], NULL);
+    if (dead != local_dead) free(dead);
+}
+
+static VkFramebuffer fb_cache_lookup(Device* d, VkRenderPass pass, uint32_t w, uint32_t h,
+                                     uint32_t layers, uint32_t n, const VkImageView* views_arr,
+                                     uint64_t hv) {
+    pthread_mutex_lock(&d->lock);
+    for (FbEntry* fe = d->fb_buckets[hv & (FB_CACHE_BUCKETS - 1)]; fe; fe = fe->next) {
+        if (fe->pass == pass && fe->width == w && fe->height == h && fe->layers == layers &&
+            fe->count == n && !memcmp(fe->views, views_arr, n * sizeof *views_arr)) {
+            VkFramebuffer fb = fe->fb;
+            pthread_mutex_unlock(&d->lock);
+            return fb;
+        }
+    }
+    pthread_mutex_unlock(&d->lock);
+    return VK_NULL_HANDLE;
+}
+
+static int fb_cache_insert(Device* d, VkRenderPass pass, uint32_t w, uint32_t h, uint32_t layers,
+                           uint32_t n, const VkImageView* views_arr, uint64_t hv,
+                           VkFramebuffer fb) {
+    if (!n || n > 18) return 0;
+    pthread_mutex_lock(&d->lock);
+    if (d->fb_count >= FB_CACHE_MAX) {
+        pthread_mutex_unlock(&d->lock);
+        return 0;
+    }
+    // Only cache when every attachment view is tracked so DestroyImageView always evicts it.
+    ImageFacts* vfs[18];
+    for (uint32_t i = 0; i < n; i++) {
+        vfs[i] = map_get(&views, H(views_arr[i]));
+        if (!vfs[i]) {
+            pthread_mutex_unlock(&d->lock);
+            return 0;
+        }
+    }
+    uint32_t bucket = (uint32_t)(hv & (FB_CACHE_BUCKETS - 1));
+    for (FbEntry* fe = d->fb_buckets[bucket]; fe; fe = fe->next) {
+        if (fe->pass == pass && fe->width == w && fe->height == h && fe->layers == layers &&
+            fe->count == n && !memcmp(fe->views, views_arr, n * sizeof *views_arr)) {
+            pthread_mutex_unlock(&d->lock);
+            return 0;  // another thread cached an identical framebuffer; caller keeps/drops its own
+        }
+    }
+    FbEntry* fe = malloc(sizeof *fe);
+    fe->pass = pass;
+    fe->width = w;
+    fe->height = h;
+    fe->layers = layers;
+    fe->count = n;
+    memcpy(fe->views, views_arr, n * sizeof *views_arr);
+    fe->fb = fb;
+    fe->next = d->fb_buckets[bucket];
+    d->fb_buckets[bucket] = fe;
+    d->fb_count++;
+    for (uint32_t i = 0; i < n; i++) vfs[i]->fb_refs++;
+    pthread_mutex_unlock(&d->lock);
+    return 1;
+}
+
 static void VKAPI_CALL CmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo* ri) {
     Command* c = command_of(cb);
     Device* d = c->device;
@@ -1268,22 +1416,50 @@ static void VKAPI_CALL CmdBeginRendering(VkCommandBuffer cb, const VkRenderingIn
     }
     PassEntry* e = pass_for(d, &k);
     if (!e) return;
-    VkFramebufferCreateInfo fi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-                                  NULL,
-                                  0,
-                                  e->pass,
-                                  n,
-                                  fb,
-                                  ri->renderArea.offset.x + ri->renderArea.extent.width,
-                                  ri->renderArea.offset.y + ri->renderArea.extent.height,
-                                  ri->viewMask ? 1 : (ri->layerCount ? ri->layerCount : 1)};
-    VkFramebuffer framebuffer = VK_NULL_HANDLE;
-    VkResult r = d->CreateFramebuffer(d->handle, &fi, NULL, &framebuffer);
-    if (r != VK_SUCCESS) {
-        say("a framebuffer for dynamic rendering: vkCreateFramebuffer %d", r);
-        return;
+    uint32_t req_w = ri->renderArea.offset.x + ri->renderArea.extent.width;
+    uint32_t req_h = ri->renderArea.offset.y + ri->renderArea.extent.height;
+    uint32_t layers = ri->viewMask ? 1 : (ri->layerCount ? ri->layerCount : 1);
+    // Use the shared minimum attachment extent when known so scissor-narrowed renderAreas
+    // on the same views reuse one VkFramebuffer instead of recreating it per rect.
+    uint32_t fb_w = req_w, fb_h = req_h;
+    if (n > 0) {
+        uint32_t min_w = UINT32_MAX, min_h = UINT32_MAX;
+        int known = 1;
+        for (uint32_t i = 0; i < n; i++) {
+            ImageFacts* vf = map_get(&views, H(fb[i]));
+            if (!vf || !vf->width || !vf->height) {
+                known = 0;
+                break;
+            }
+            if (vf->width < min_w) min_w = vf->width;
+            if (vf->height < min_h) min_h = vf->height;
+        }
+        if (known && min_w >= req_w && min_h >= req_h) {
+            fb_w = min_w;
+            fb_h = min_h;
+        }
     }
-    keep_framebuffer(c, framebuffer);
+    uint64_t hv = n ? fb_hash(e->pass, fb_w, fb_h, layers, n, fb) : 0;
+    VkFramebuffer framebuffer =
+        n ? fb_cache_lookup(d, e->pass, fb_w, fb_h, layers, n, fb, hv) : VK_NULL_HANDLE;
+    if (framebuffer == VK_NULL_HANDLE) {
+        VkFramebufferCreateInfo fi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+                                      NULL,
+                                      0,
+                                      e->pass,
+                                      n,
+                                      fb,
+                                      fb_w,
+                                      fb_h,
+                                      layers};
+        VkResult r = d->CreateFramebuffer(d->handle, &fi, NULL, &framebuffer);
+        if (r != VK_SUCCESS) {
+            say("a framebuffer for dynamic rendering: vkCreateFramebuffer %d", r);
+            return;
+        }
+        if (!n || !fb_cache_insert(d, e->pass, fb_w, fb_h, layers, n, fb, hv, framebuffer))
+            keep_framebuffer(c, framebuffer);
+    }
     VkRenderPassBeginInfo bi = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, NULL, e->pass,
                                 framebuffer, ri->renderArea, n, clears};
     VkSubpassBeginInfo si = {VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO, NULL, VK_SUBPASS_CONTENTS_INLINE};
@@ -2837,6 +3013,402 @@ static uint32_t* lower_bitcast_64_v2x32(const uint32_t* in, size_t words, size_t
     return out;
 }
 
+// Maleoon 910's BiSheng shader compiler (libbishenggpucompiler_v200.so) SIGSEGVs when a
+// shader chains OpAccessChain on a PhysicalStorageBuffer pointer (e.g. %p1 = OpAccessChain
+// %p0 0; %p2 = OpAccessChain %p1 i). Collapsing the chain into a single OpAccessChain with
+// all indices is semantically identical and compiles cleanly.
+// Returns a malloc'd copy, or NULL where nothing applies.
+static uint32_t* collapse_psb_access_chains(const uint32_t* in, size_t words, size_t* out_words) {
+    enum {
+        OP_NAME = 5,
+        OP_TYPE_POINTER = 32,
+        OP_FUNCTION = 54,
+        OP_ACCESS_CHAIN = 65,
+        OP_IN_BOUNDS_ACCESS_CHAIN = 66,
+        OP_DECORATE = 71,
+        OP_COPY_OBJECT = 83,
+        OP_DECORATE_ID = 332,
+        STORAGE_PSB = 5349,
+    };
+    if (!in || words < 5 || in[0] != 0x07230203u) return NULL;
+    const uint32_t bound = in[3];
+    if (!bound) return NULL;
+    uint8_t* is_psb_ptr = calloc(bound, 1);
+    uint8_t* ac_op = calloc(bound, 1);
+    uint32_t* ac_off = calloc(bound, sizeof *ac_off);
+    uint32_t* copy_src = calloc(bound, sizeof *copy_src);
+    uint8_t* is_parent = calloc(bound, 1);
+    uint8_t* used_other = calloc(bound, 1);
+    uint32_t* out = NULL;
+    if (!is_psb_ptr || !ac_op || !ac_off || !copy_src || !is_parent || !used_other) goto done;
+
+    // Pass 1: find PhysicalStorageBuffer pointer types, PSB AccessChains, and OpCopyObject.
+    size_t first_function = 0;
+    for (size_t i = 5; i < words;) {
+        uint32_t wc = in[i] >> 16, op = in[i] & 0xffff;
+        if (!wc || i + wc > words) goto done;
+        const uint32_t* w = in + i;
+        if (op == OP_TYPE_POINTER && wc == 4 && w[1] < bound && w[2] == STORAGE_PSB) {
+            is_psb_ptr[w[1]] = 1;
+        } else if (op == OP_FUNCTION && !first_function) {
+            first_function = i;
+        } else if ((op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_ACCESS_CHAIN) && wc >= 4 &&
+                   w[1] < bound && w[2] < bound && is_psb_ptr[w[1]]) {
+            ac_op[w[2]] = (uint8_t)op;
+            ac_off[w[2]] = (uint32_t)i;
+        } else if (op == OP_COPY_OBJECT && wc == 4 && w[1] < bound && w[2] < bound &&
+                   w[3] < bound && is_psb_ptr[w[1]]) {
+            copy_src[w[2]] = w[3];
+        }
+        i += wc;
+    }
+
+    // Pass 2: detect chained PSB AccessChains and track non-chain uses.
+    int found_chain = 0;
+    size_t extra_words = 0;
+    for (size_t i = 5; i < words;) {
+        uint32_t wc = in[i] >> 16, op = in[i] & 0xffff;
+        const uint32_t* w = in + i;
+        int is_psb_ac = (op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_ACCESS_CHAIN) && wc >= 4 &&
+                        w[2] < bound && ac_op[w[2]] != 0;
+        if (is_psb_ac) {
+            for (uint32_t k = 4; k < wc; k++)
+                if (w[k] < bound) used_other[w[k]] = 1;
+            uint32_t cur = w[3];
+            uint32_t total_wc = wc;
+            int depth = 0, chained = 0;
+            while (cur < bound && depth < 32) {
+                while (cur < bound && copy_src[cur] && depth < 32) {
+                    cur = copy_src[cur];
+                    depth++;
+                }
+                if (cur >= bound || !ac_op[cur]) break;
+                const uint32_t* pw = in + ac_off[cur];
+                uint32_t pwc = pw[0] >> 16;
+                if (pwc < 4 || total_wc + (pwc - 4) > 0xffffu) {
+                    used_other[w[3]] = 1;
+                    used_other[cur] = 1;
+                    chained = 0;
+                    break;
+                }
+                is_parent[cur] = 1;
+                total_wc += pwc - 4;
+                cur = pw[3];
+                chained = 1;
+                depth++;
+            }
+            if (chained) {
+                found_chain = 1;
+                extra_words += total_wc - wc;
+            } else if (w[3] < bound) {
+                used_other[w[3]] = 1;
+            }
+        } else if (op == OP_NAME && wc >= 2) {
+            if (w[1] < bound) used_other[w[1]] = 1;
+        } else if (op == OP_DECORATE && wc >= 2) {
+            if (w[1] < bound) used_other[w[1]] = 1;
+        } else if (op == OP_DECORATE_ID && wc >= 2) {
+            if (w[1] < bound) used_other[w[1]] = 1;
+            for (uint32_t k = 3; k < wc; k++)
+                if (w[k] < bound) used_other[w[k]] = 1;
+        } else if (first_function && i >= first_function) {
+            for (uint32_t k = 1; k < wc; k++)
+                if (w[k] < bound) used_other[w[k]] = 1;
+        }
+        i += wc;
+    }
+    if (!found_chain) goto done;
+
+    // Pass 3: emit module with collapsed chains and dead intermediate PSB ACs removed.
+    out = malloc((words + extra_words) * sizeof *out);
+    if (!out) goto done;
+    memcpy(out, in, 20);
+    size_t o = 5;
+    for (size_t i = 5; i < words;) {
+        uint32_t wc = in[i] >> 16, op = in[i] & 0xffff;
+        const uint32_t* w = in + i;
+        int is_psb_ac = (op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_ACCESS_CHAIN) && wc >= 4 &&
+                        w[2] < bound && ac_op[w[2]] != 0;
+        if (is_psb_ac && is_parent[w[2]] && !used_other[w[2]]) {
+            i += wc;
+            continue;
+        }
+        if (is_psb_ac) {
+            uint32_t chain_off[33];
+            int nchain = 0;
+            chain_off[nchain++] = (uint32_t)i;
+            uint32_t cur = w[3];
+            uint32_t root = cur;
+            uint32_t total_wc = wc;
+            uint32_t combined_op = op;
+            int depth = 0, ok = 1;
+            while (cur < bound && depth < 32 && nchain < 33) {
+                while (cur < bound && copy_src[cur] && depth < 32) {
+                    cur = copy_src[cur];
+                    depth++;
+                }
+                if (cur >= bound || !ac_op[cur]) break;
+                const uint32_t* pw = in + ac_off[cur];
+                uint32_t pwc = pw[0] >> 16;
+                if (pwc < 4 || total_wc + (pwc - 4) > 0xffffu) {
+                    ok = 0;
+                    break;
+                }
+                if ((pw[0] & 0xffffu) == OP_ACCESS_CHAIN) combined_op = OP_ACCESS_CHAIN;
+                chain_off[nchain++] = ac_off[cur];
+                total_wc += pwc - 4;
+                cur = pw[3];
+                root = cur;
+                depth++;
+            }
+            if (ok && nchain > 1) {
+                out[o++] = (total_wc << 16) | combined_op;
+                out[o++] = w[1];
+                out[o++] = w[2];
+                out[o++] = root;
+                for (int c = nchain - 1; c >= 0; c--) {
+                    const uint32_t* cw = in + chain_off[c];
+                    uint32_t cwc = cw[0] >> 16;
+                    for (uint32_t k = 4; k < cwc; k++) out[o++] = cw[k];
+                }
+                i += wc;
+                continue;
+            }
+        }
+        memcpy(out + o, w, wc * sizeof *out);
+        o += wc;
+        i += wc;
+    }
+    *out_words = o;
+done:
+    free(is_psb_ptr);
+    free(ac_op);
+    free(ac_off);
+    free(copy_src);
+    free(is_parent);
+    free(used_other);
+    return out;
+}
+
+// Maleoon 910's BiSheng shader compiler (libbishenggpucompiler_v200.so) hits SIGSEGV or
+// LLVM SelectionDAG SIGABRT ("Cannot select: v4f32 = or/fadd/zero_extend v4f16 load") when
+// compiling shaders that widen OpBitcast %v4half %v2uint via OpFConvert %v4float.
+// Rewriting that exact conversion to two GLSL.std.450 UnpackHalf2x16 calls +
+// OpVectorShuffle is bit-exact and avoids the compiler crash.
+// Returns a malloc'd copy, or NULL where nothing applies.
+static uint32_t* lower_bitcast_half_to_unpack(const uint32_t* in, size_t words,
+                                              size_t* out_words) {
+    enum {
+        OP_UNDEF = 1,
+        OP_NAME = 5,
+        OP_EXT_INST_IMPORT = 11,
+        OP_EXT_INST = 12,
+        OP_MEMORY_MODEL = 14,
+        OP_TYPE_INT = 21,
+        OP_TYPE_FLOAT = 22,
+        OP_TYPE_VECTOR = 23,
+        OP_CONSTANT_COMPOSITE = 44,
+        OP_CONSTANT_NULL = 46,
+        OP_FUNCTION = 54,
+        OP_FUNCTION_PARAMETER = 55,
+        OP_LOAD = 61,
+        OP_DECORATE = 71,
+        OP_VECTOR_SHUFFLE = 79,
+        OP_COMPOSITE_CONSTRUCT = 80,
+        OP_COMPOSITE_EXTRACT = 81,
+        OP_COMPOSITE_INSERT = 82,
+        OP_COPY_OBJECT = 83,
+        OP_FCONVERT = 115,
+        OP_BITCAST = 124,
+        OP_SELECT = 169,
+        OP_PHI = 245,
+        OP_DECORATE_ID = 332,
+        DEC_NO_CONTRACTION = 29,
+        GLSL_UNPACK_HALF_2X16 = 62,
+    };
+    if (!in || words < 5 || in[0] != 0x07230203u) return NULL;
+    const uint32_t bound = in[3];
+    if (!bound) return NULL;
+    uint32_t* bc_src = calloc(bound, sizeof *bc_src);
+    uint8_t* is_v2u32 = calloc(bound, 1);
+    uint32_t* rw_fconv = calloc(bound, sizeof *rw_fconv);
+    uint32_t* bc_fconv_uses = calloc(bound, sizeof *bc_fconv_uses);
+    uint8_t* bc_other_uses = calloc(bound, 1);
+    uint32_t* out = NULL;
+    if (!bc_src || !is_v2u32 || !rw_fconv || !bc_fconv_uses || !bc_other_uses) goto done;
+
+    uint32_t glsl = 0, u32 = 0, v2u32 = 0, f16 = 0, v4f16 = 0, f32 = 0, v2f32 = 0, v4f32 = 0;
+    size_t first_function = 0;
+    // Pass 1: types, GLSL.std.450 import, and v2uint value ids.
+    for (size_t i = 5; i < words;) {
+        uint32_t wc = in[i] >> 16, op = in[i] & 0xffff;
+        if (!wc || i + wc > words) goto done;
+        const uint32_t* w = in + i;
+        if (op == OP_EXT_INST_IMPORT && wc >= 3 && spirv_string_eq(w + 2, wc - 2, "GLSL.std.450")) {
+            glsl = w[1];
+        } else if (op == OP_TYPE_INT && wc == 4 && w[2] == 32 && w[3] == 0 && !u32) {
+            u32 = w[1];
+        } else if (op == OP_TYPE_FLOAT && wc == 3 && w[2] == 16 && !f16) {
+            f16 = w[1];
+        } else if (op == OP_TYPE_FLOAT && wc == 3 && w[2] == 32 && !f32) {
+            f32 = w[1];
+        } else if (op == OP_TYPE_VECTOR && wc == 4) {
+            if (u32 && w[2] == u32 && w[3] == 2 && !v2u32) v2u32 = w[1];
+            if (f16 && w[2] == f16 && w[3] == 4 && !v4f16) v4f16 = w[1];
+            if (f32 && w[2] == f32 && w[3] == 2 && !v2f32) v2f32 = w[1];
+            if (f32 && w[2] == f32 && w[3] == 4 && !v4f32) v4f32 = w[1];
+        } else if (op == OP_FUNCTION && !first_function) {
+            first_function = i;
+        }
+        if (v2u32 && wc >= 3 && w[2] < bound && w[1] == v2u32 &&
+            (op == OP_UNDEF || op == OP_CONSTANT_COMPOSITE || op == OP_CONSTANT_NULL ||
+             op == OP_FUNCTION_PARAMETER || op == OP_LOAD || op == OP_VECTOR_SHUFFLE ||
+             op == OP_COMPOSITE_CONSTRUCT || op == OP_COMPOSITE_EXTRACT ||
+             op == OP_COMPOSITE_INSERT || op == OP_COPY_OBJECT || op == OP_BITCAST ||
+             op == OP_SELECT || op == OP_PHI)) {
+            is_v2u32[w[2]] = 1;
+        }
+        i += wc;
+    }
+    if (!u32 || !v2u32 || !f16 || !v4f16 || !f32 || !v4f32 || !first_function) goto done;
+
+    // Pass 2: record OpBitcast %v4f16 %v2u32 and matching OpFConvert %v4f32 %h.
+    int found = 0;
+    for (size_t i = 5; i < words;) {
+        uint32_t wc = in[i] >> 16, op = in[i] & 0xffff;
+        const uint32_t* w = in + i;
+        if (op == OP_BITCAST && wc == 4 && w[1] == v4f16 && w[2] < bound && w[3] < bound &&
+            is_v2u32[w[3]]) {
+            bc_src[w[2]] = w[3];
+        } else if (op == OP_FCONVERT && wc == 4 && w[1] == v4f32 && w[2] < bound && w[3] < bound &&
+                   bc_src[w[3]]) {
+            rw_fconv[w[2]] = bc_src[w[3]];
+            bc_fconv_uses[w[3]]++;
+            found++;
+        }
+        i += wc;
+    }
+    if (!found) goto done;
+
+    // Pass 3: track non-FConvert uses of the OpBitcast results so dead ones can be dropped.
+    for (size_t i = 5; i < words;) {
+        uint32_t wc = in[i] >> 16, op = in[i] & 0xffff;
+        const uint32_t* w = in + i;
+        if (op == OP_FCONVERT && wc == 4 && w[2] < bound && rw_fconv[w[2]]) {
+            i += wc;
+            continue;
+        }
+        if (op == OP_BITCAST && wc == 4 && w[2] < bound && bc_src[w[2]]) {
+            i += wc;
+            continue;
+        }
+        if (op == OP_DECORATE && wc == 3 && w[2] == DEC_NO_CONTRACTION && w[1] < bound &&
+            bc_src[w[1]]) {
+            i += wc;
+            continue;
+        }
+        if ((op == OP_DECORATE || op == OP_NAME) && wc >= 2 && w[1] < bound && bc_src[w[1]]) {
+            bc_other_uses[w[1]] = 1;
+        } else if (op == OP_DECORATE_ID && wc >= 2) {
+            if (w[1] < bound && bc_src[w[1]]) bc_other_uses[w[1]] = 1;
+            for (uint32_t k = 3; k < wc; k++)
+                if (w[k] < bound && bc_src[w[k]]) bc_other_uses[w[k]] = 1;
+        } else if (i >= first_function) {
+            for (uint32_t k = 1; k < wc; k++)
+                if (w[k] < bound && bc_src[w[k]]) bc_other_uses[w[k]] = 1;
+        }
+        i += wc;
+    }
+
+    // Pass 4: emit rewritten module.
+    uint32_t next = bound;
+    const uint32_t new_glsl = glsl ? 0 : next++;
+    if (new_glsl) glsl = new_glsl;
+    const uint32_t new_v2f32 = v2f32 ? 0 : next++;
+    if (new_v2f32) v2f32 = new_v2f32;
+    size_t extra = (new_glsl ? 6 : 0) + (new_v2f32 ? 4 : 0) + (size_t)found * 27;
+    out = malloc((words + extra) * sizeof *out);
+    if (!out) goto done;
+    memcpy(out, in, 20);
+    size_t o = 5;
+    for (size_t i = 5; i < words;) {
+        uint32_t wc = in[i] >> 16, op = in[i] & 0xffff;
+        const uint32_t* w = in + i;
+        if (op == OP_MEMORY_MODEL && new_glsl) {
+            out[o++] = (6u << 16) | OP_EXT_INST_IMPORT;
+            out[o++] = glsl;
+            memset(&out[o], 0, 16);
+            memcpy(&out[o], "GLSL.std.450", 12);
+            o += 4;
+        }
+        if (i == first_function && new_v2f32) {
+            out[o++] = (4u << 16) | OP_TYPE_VECTOR;
+            out[o++] = v2f32;
+            out[o++] = f32;
+            out[o++] = 2u;
+        }
+        if (op == OP_DECORATE && wc == 3 && w[2] == DEC_NO_CONTRACTION && w[1] < bound &&
+            (rw_fconv[w[1]] || (bc_fconv_uses[w[1]] && !bc_other_uses[w[1]]))) {
+            i += wc;
+            continue;
+        }
+        if (op == OP_BITCAST && wc == 4 && w[2] < bound && bc_fconv_uses[w[2]] &&
+            !bc_other_uses[w[2]]) {
+            i += wc;
+            continue;
+        }
+        if (op == OP_FCONVERT && wc == 4 && w[2] < bound && rw_fconv[w[2]]) {
+            uint32_t res = w[2], u2 = rw_fconv[res];
+            uint32_t lo = next++, hi = next++, xy = next++, zw = next++;
+            out[o++] = (5u << 16) | OP_COMPOSITE_EXTRACT;
+            out[o++] = u32;
+            out[o++] = lo;
+            out[o++] = u2;
+            out[o++] = 0u;
+            out[o++] = (5u << 16) | OP_COMPOSITE_EXTRACT;
+            out[o++] = u32;
+            out[o++] = hi;
+            out[o++] = u2;
+            out[o++] = 1u;
+            out[o++] = (6u << 16) | OP_EXT_INST;
+            out[o++] = v2f32;
+            out[o++] = xy;
+            out[o++] = glsl;
+            out[o++] = GLSL_UNPACK_HALF_2X16;
+            out[o++] = lo;
+            out[o++] = (6u << 16) | OP_EXT_INST;
+            out[o++] = v2f32;
+            out[o++] = zw;
+            out[o++] = glsl;
+            out[o++] = GLSL_UNPACK_HALF_2X16;
+            out[o++] = hi;
+            out[o++] = (9u << 16) | OP_VECTOR_SHUFFLE;
+            out[o++] = v4f32;
+            out[o++] = res;
+            out[o++] = xy;
+            out[o++] = zw;
+            out[o++] = 0u;
+            out[o++] = 1u;
+            out[o++] = 2u;
+            out[o++] = 3u;
+            i += wc;
+            continue;
+        }
+        memcpy(out + o, w, wc * sizeof *out);
+        o += wc;
+        i += wc;
+    }
+    out[3] = next;
+    *out_words = o;
+done:
+    free(bc_src);
+    free(is_v2u32);
+    free(rw_fconv);
+    free(bc_fconv_uses);
+    free(bc_other_uses);
+    return out;
+}
+
 static VkResult VKAPI_CALL CreateShaderModule(VkDevice dev, const VkShaderModuleCreateInfo* info,
                                               const VkAllocationCallbacks* a, VkShaderModule* out) {
     Device* d = device_of(dev);
@@ -2867,6 +3439,17 @@ static VkResult VKAPI_CALL CreateShaderModule(VkDevice dev, const VkShaderModule
                 words = lowered_words;
             }
         }
+        if (d->physical->collapse_psb_ac) {
+            size_t collapsed_words = 0;
+            uint32_t* collapsed = collapse_psb_access_chains(code ? code : info->pCode,
+                                                             code ? words : info->codeSize / 4,
+                                                             &collapsed_words);
+            if (collapsed) {
+                free(code);
+                code = collapsed;
+                words = collapsed_words;
+            }
+        }
         if (d->physical->lower_bitcast_i64_v2) {
             size_t bda_words = 0;
             uint32_t* bda = lower_bda_uvec2_ptr(code ? code : info->pCode,
@@ -2885,6 +3468,17 @@ static VkResult VKAPI_CALL CreateShaderModule(VkDevice dev, const VkShaderModule
                 free(code);
                 code = bc;
                 words = bc_words;
+            }
+        }
+        if (d->physical->lower_bitcast_half) {
+            size_t unpacked_words = 0;
+            uint32_t* unpacked = lower_bitcast_half_to_unpack(code ? code : info->pCode,
+                                                              code ? words : info->codeSize / 4,
+                                                              &unpacked_words);
+            if (unpacked) {
+                free(code);
+                code = unpacked;
+                words = unpacked_words;
             }
         }
     }
@@ -2992,13 +3586,16 @@ static Physical* learn_physical(Instance* in, VkPhysicalDevice pd) {
     }
     if (maleoon910) {
         p->lower_bitcast_i64_v2 = 1;
+        p->collapse_psb_ac = 1;
+        p->lower_bitcast_half = 1;
         p->emulate_subgroup_ctrl = !has_ext(p, "VK_EXT_subgroup_size_control");
         p->emulate_cache_ctrl = !has_ext(p, "VK_EXT_pipeline_creation_cache_control");
         p->emulate_robust_image = !has_ext(p, "VK_EXT_image_robustness");
         p->coalesce_uds = 1;
         say("Maleoon 910 Vulkan 1.2 workarounds active: subgroup_ctrl=%d "
-            "cache_ctrl=%d robust_image=%d",
-            p->emulate_subgroup_ctrl, p->emulate_cache_ctrl, p->emulate_robust_image);
+            "cache_ctrl=%d robust_image=%d psb_ac=%d unpack_half=%d",
+            p->emulate_subgroup_ctrl, p->emulate_cache_ctrl, p->emulate_robust_image,
+            p->collapse_psb_ac, p->lower_bitcast_half);
     }
     if (p->adapted)
         say("%s: Vulkan %u.%u.%u (vendor 0x%x, driver 0x%x), shown as 1.3", props.deviceName,

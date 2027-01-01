@@ -406,6 +406,29 @@ static VkResult VKAPI_CALL stub_enum_dev_exts(VkPhysicalDevice pd, const char* l
     return VK_SUCCESS;
 }
 
+static uint32_t fb_test_created, fb_test_destroyed;
+static VkResult VKAPI_CALL fb_test_create(VkDevice dev, const VkFramebufferCreateInfo* fi,
+                                          const VkAllocationCallbacks* a, VkFramebuffer* out) {
+    (void)dev;
+    (void)fi;
+    (void)a;
+    *out = (VkFramebuffer)(uintptr_t)(0x5000 + ++fb_test_created);
+    return VK_SUCCESS;
+}
+static void VKAPI_CALL fb_test_destroy(VkDevice dev, VkFramebuffer fb,
+                                       const VkAllocationCallbacks* a) {
+    (void)dev;
+    (void)fb;
+    (void)a;
+    fb_test_destroyed++;
+}
+static void VKAPI_CALL fb_test_noop_destroy_view(VkDevice dev, VkImageView v,
+                                                 const VkAllocationCallbacks* a) {
+    (void)dev;
+    (void)v;
+    (void)a;
+}
+
 static _Atomic int uds_conc_entered, uds_conc_release, uds_conc_finished, uds_conc_submits;
 
 static void VKAPI_CALL mock_blocking_uds(VkDevice dev, uint32_t nw, const VkWriteDescriptorSet* w,
@@ -1105,5 +1128,154 @@ int main(void) {
 
         map_take(&devices, H(guard_dev.handle));
         puts("Vulkan adapter: compile-required pipeline guard passed");
+    }
+
+    // Maleoon 910 PhysicalStorageBuffer OpAccessChain collapsing.
+    {
+#define I(n, op) ((uint32_t)(n) << 16 | (op))
+        const uint32_t mod[] = {
+            0x07230203u, 0x00010400u, 0, 20, 0,
+            I(2, 17), 1,                     // OpCapability Shader
+            I(3, 14), 5348, 1,               // OpMemoryModel PhysicalStorageBuffer64 GLSL450
+            I(4, 21), 1, 32, 0,              // %1 = uint
+            I(4, 30), 2, 1, 1,               // %2 = struct { uint, uint }
+            I(3, 30), 3, 2,                  // %3 = struct { %2 }
+            I(4, 32), 4, 5349, 3,            // %4 = PSB* %3
+            I(4, 32), 5, 5349, 2,            // %5 = PSB* %2
+            I(4, 32), 6, 5349, 1,            // %6 = PSB* uint
+            I(4, 43), 1, 7, 0,               // %7 = uint 0
+            I(4, 43), 1, 8, 1,               // %8 = uint 1
+            I(2, 19), 9,                     // %9 = void
+            I(3, 33), 10, 9,                 // %10 = fn()
+            I(5, 54), 9, 11, 0, 10,          // %11 = OpFunction
+            I(2, 248), 12,                   // %12 = OpLabel
+            I(4, 125), 4, 13, 7,             // %13 = OpConvertUToPtr %4 %7 (synthetic base)
+            I(5, 65), 5, 14, 13, 7,          // %14 = OpAccessChain %5 %13 %7 (dead once collapsed)
+            I(5, 65), 6, 15, 14, 8,          // %15 = OpAccessChain %6 %14 %8
+            I(4, 61), 1, 16, 15,             // %16 = OpLoad %1 %15
+            I(1, 253),                       // OpReturn
+            I(1, 56),                        // OpFunctionEnd
+        };
+        const size_t words = sizeof mod / 4;
+        size_t out_n = 0;
+        uint32_t* out = collapse_psb_access_chains(mod, words, &out_n);
+        assert(out != NULL && out_n == words - 4);
+        int saw_14 = 0, saw_15 = 0;
+        for (size_t i = 5; i < out_n; i += out[i] >> 16) {
+            const uint32_t* w = out + i;
+            uint32_t n = w[0] >> 16, op = w[0] & 0xffff;
+            if (op == 65 && w[2] == 14) saw_14 = 1;
+            if (op == 65 && w[2] == 15) {
+                saw_15 = 1;
+                assert(n == 6 && w[1] == 6 && w[3] == 13 && w[4] == 7 && w[5] == 8);
+            }
+        }
+        assert(!saw_14 && saw_15);
+        assert(collapse_psb_access_chains(out, out_n, &out_n) == NULL);
+        free(out);
+#undef I
+    }
+    puts("Vulkan adapter: Maleoon 910 PSB OpAccessChain collapsing passed");
+
+    // Maleoon 910 OpBitcast %v4half %v2uint -> OpFConvert %v4float lowering to UnpackHalf2x16.
+    {
+#define I(n, op) ((uint32_t)(n) << 16 | (op))
+        const uint32_t mod[] = {
+            0x07230203u, 0x00010400u, 0, 20, 0,
+            I(2, 17), 1,                     // OpCapability Shader
+            I(2, 17), 9,                     // OpCapability Float16
+            I(3, 14), 0, 1,                  // OpMemoryModel Logical GLSL450 (no GLSL.std.450 import)
+            I(3, 71), 16, 29,                // OpDecorate %16 NoContraction
+            I(4, 21), 1, 32, 0,              // %1 = uint
+            I(4, 23), 2, 1, 2,               // %2 = v2uint
+            I(3, 22), 3, 16,                 // %3 = half
+            I(4, 23), 4, 3, 4,               // %4 = v4half
+            I(3, 22), 5, 32,                 // %5 = float
+            I(4, 23), 6, 5, 4,               // %6 = v4float (no v2float)
+            I(4, 43), 1, 7, 0,               // %7 = uint 0
+            I(2, 19), 9,                     // %9 = void
+            I(3, 33), 10, 9,                 // %10 = fn()
+            I(5, 54), 9, 11, 0, 10,          // %11 = OpFunction
+            I(2, 248), 12,                   // %12 = OpLabel
+            I(5, 80), 2, 14, 7, 7,           // %14 = OpCompositeConstruct %2 %7 %7
+            I(4, 124), 4, 15, 14,            // %15 = OpBitcast %4 %14
+            I(4, 115), 6, 16, 15,            // %16 = OpFConvert %6 %15
+            I(1, 253),                       // OpReturn
+            I(1, 56),                        // OpFunctionEnd
+        };
+        const size_t words = sizeof mod / 4;
+        size_t out_n = 0;
+        uint32_t* out = lower_bitcast_half_to_unpack(mod, words, &out_n);
+        assert(out != NULL && out_n > words && out[3] > mod[3]);
+        int saw_import = 0, saw_v2f = 0, saw_bc = 0, saw_fc = 0, saw_nc = 0, saw_unpack = 0, saw_shuf = 0;
+        for (size_t i = 5; i < out_n; i += out[i] >> 16) {
+            const uint32_t* w = out + i;
+            uint32_t n = w[0] >> 16, op = w[0] & 0xffff;
+            assert(n && i + n <= out_n);
+            if (op == 11) { saw_import = 1; assert(n == 6); }
+            if (op == 23 && w[2] == 5 && w[3] == 2) saw_v2f = 1;
+            if (op == 124 && w[2] == 15) saw_bc = 1;
+            if (op == 115 && w[2] == 16) saw_fc = 1;
+            if (op == 71 && w[1] == 16 && w[2] == 29) saw_nc = 1;
+            if (op == 12 && w[4] == 62) saw_unpack++;
+            if (op == 79 && w[2] == 16 && w[1] == 6) saw_shuf = 1;
+        }
+        assert(saw_import && saw_v2f && !saw_bc && !saw_fc && !saw_nc && saw_unpack == 2 && saw_shuf);
+        assert(lower_bitcast_half_to_unpack(out, out_n, &out_n) == NULL);
+        free(out);
+#undef I
+    }
+    puts("Vulkan adapter: Maleoon 910 UnpackHalf2x16 lowering passed");
+
+    // Dynamic-rendering framebuffer cache: reuses across scissor-narrowed renderAreas on the
+    // same views and destroys cached framebuffers only when a referenced view is destroyed.
+    {
+        fb_test_created = fb_test_destroyed = 0;
+        Device fbd = {.handle = (VkDevice)(uintptr_t)0x5001,
+                      .CreateFramebuffer = fb_test_create,
+                      .DestroyFramebuffer = fb_test_destroy,
+                      .DestroyImageView = fb_test_noop_destroy_view};
+        pthread_mutex_init(&fbd.lock, NULL);
+        map_put(&devices, H(fbd.handle), &fbd);
+
+        VkImageView v1 = (VkImageView)(uintptr_t)0x6001;
+        VkImageView v2 = (VkImageView)(uintptr_t)0x6002;
+        ImageFacts* f1 = calloc(1, sizeof *f1);
+        ImageFacts* f2 = calloc(1, sizeof *f2);
+        f1->format = f2->format = VK_FORMAT_B8G8R8A8_UNORM;
+        f1->samples = f2->samples = VK_SAMPLE_COUNT_1_BIT;
+        f1->width = f2->width = 2560;
+        f1->height = f2->height = 1600;
+        map_put(&views, H(v1), f1);
+        map_put(&views, H(v2), f2);
+
+        VkRenderPass rp = (VkRenderPass)(uintptr_t)0x7001;
+        VkImageView pair[2] = {v1, v2};
+        uint64_t h1 = fb_hash(rp, 2560, 1600, 1, 2, pair);
+        VkFramebuffer fb1 = (VkFramebuffer)(uintptr_t)0x5001;
+        fb_test_created = 1;
+        assert(fb_cache_insert(&fbd, rp, 2560, 1600, 1, 2, pair, h1, fb1) == 1);
+        assert(fbd.fb_count == 1 && f1->fb_refs == 1 && f2->fb_refs == 1);
+        assert(fb_cache_lookup(&fbd, rp, 2560, 1600, 1, 2, pair, h1) == fb1);
+
+        VkImageView dup[2] = {v1, v1};
+        uint64_t h2 = fb_hash(rp, 1280, 800, 1, 2, dup);
+        VkFramebuffer fb2 = (VkFramebuffer)(uintptr_t)0x5002;
+        assert(fb_cache_insert(&fbd, rp, 1280, 800, 1, 2, dup, h2, fb2) == 1);
+        assert(fbd.fb_count == 2 && f1->fb_refs == 3 && f2->fb_refs == 1);
+
+        DestroyImageView(fbd.handle, v1, NULL);
+        assert(fbd.fb_count == 0 && fb_test_destroyed == 2 && f2->fb_refs == 0);
+        DestroyImageView(fbd.handle, v2, NULL);
+        assert(fb_test_destroyed == 2);
+
+        VkImageView untracked = (VkImageView)(uintptr_t)0x6999;
+        uint64_t hu = fb_hash(rp, 64, 64, 1, 1, &untracked);
+        assert(fb_cache_insert(&fbd, rp, 64, 64, 1, 1, &untracked, hu, fb1) == 0);
+        assert(fbd.fb_count == 0);
+
+        map_take(&devices, H(fbd.handle));
+        pthread_mutex_destroy(&fbd.lock);
+        puts("Vulkan adapter: framebuffer cache reuse and eviction passed");
     }
 }
