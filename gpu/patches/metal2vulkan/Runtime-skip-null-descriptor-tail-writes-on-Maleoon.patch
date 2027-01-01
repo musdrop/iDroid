@@ -20,7 +20,7 @@ Signed-off-by: musdrop <musdrop@users.noreply.github.com>
  2 files changed, 21 insertions(+), 1 deletion(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
-index 318715d..1635dad 100644
+index 318715d6ac338fb39df88cf762ed2b066750b5c6..1635dad5a845bd9f9bcbd4e73c217c56e7830d95 100644
 --- a/crates/metal2vulkan-runtime/src/arrays.rs
 +++ b/crates/metal2vulkan-runtime/src/arrays.rs
 @@ -859,6 +859,10 @@ pub(crate) struct Arrays {
@@ -69,7 +69,7 @@ index 318715d..1635dad 100644
              tables: IndexTables::default(),
              samplers: Mutex::new(
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 38aa325..c034d38 100644
+index 38aa325b1c39aa1c6041f04af0bdfd6ce5b32fd9..c034d3819513009390951f7e0bf003bf29ff8c81 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -1030,7 +1030,7 @@ impl Device {

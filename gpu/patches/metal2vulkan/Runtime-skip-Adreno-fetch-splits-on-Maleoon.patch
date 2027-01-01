@@ -20,7 +20,7 @@ Signed-off-by: musdrop <musdrop@users.noreply.github.com>
  2 files changed, 8 insertions(+)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index b14acdb..38aa325 100644
+index b14acdbf225315b31dc0291f999a2784af7a5698..38aa325b1c39aa1c6041f04af0bdfd6ce5b32fd9 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -350,6 +350,12 @@ pub(crate) struct Core {
@@ -45,7 +45,7 @@ index b14acdb..38aa325 100644
              multi_viewport: capabilities.features.core.multi_viewport == vk::TRUE,
              render_passes,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 11dee8b..9117eca 100644
+index 11dee8b81fab9015036cfc8fd14201a7c563975e..9117eca9f99218242833eb33c45d7916d07b3305 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -6764,6 +6764,7 @@ impl RenderCommandEncoder {

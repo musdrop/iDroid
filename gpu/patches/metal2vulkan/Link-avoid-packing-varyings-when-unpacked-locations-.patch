@@ -23,7 +23,7 @@ Signed-off-by: musdrop <musdrop@users.noreply.github.com>
  2 files changed, 30 insertions(+), 4 deletions(-)
 
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index f3c5d0a..e9df141 100644
+index f3c5d0ac37a86cacc5f64f9959bfe6b723d33ff4..e9df141c5ebfc058f280a7c76c7f260432b75196 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -58,7 +58,7 @@ mod tests;
@@ -36,7 +36,7 @@ index f3c5d0a..e9df141 100644
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
 diff --git a/crates/metal2vulkan/src/pipeline/link/varyings.rs b/crates/metal2vulkan/src/pipeline/link/varyings.rs
-index 486cd55..94499ab 100644
+index 486cd551d3df1450ebe7f02d196494ce6556c676..94499ab5fc9be1cc7fd8082758e6b2b3f8e9d9f8 100644
 --- a/crates/metal2vulkan/src/pipeline/link/varyings.rs
 +++ b/crates/metal2vulkan/src/pipeline/link/varyings.rs
 @@ -451,13 +451,23 @@ pub fn assign(stages: &[&FunctionArtifact], p: &DeviceProfile) -> Result<Locatio
