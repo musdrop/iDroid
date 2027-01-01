@@ -477,6 +477,41 @@ static void* conc_submit_worker(void* arg) {
     return NULL;
 }
 
+static unsigned mock_uds_flush_calls;
+static void VKAPI_CALL mock_count_uds(VkDevice dev, uint32_t nw, const VkWriteDescriptorSet* w,
+                                      uint32_t nc, const VkCopyDescriptorSet* c) {
+    (void)dev; (void)nw; (void)w; (void)nc; (void)c;
+    mock_uds_flush_calls++;
+}
+
+static unsigned mock_pc_merges, mock_pc_get_calls;
+static VkPipelineCache mock_last_merge_dst, mock_last_merge_src;
+static VkResult VKAPI_CALL mock_create_pc(VkDevice dev, const VkPipelineCacheCreateInfo* info,
+                                          const VkAllocationCallbacks* alloc, VkPipelineCache* out) {
+    (void)dev; (void)info; (void)alloc;
+    *out = (VkPipelineCache)(uintptr_t)0x8100;
+    return VK_SUCCESS;
+}
+static VkResult VKAPI_CALL mock_merge_pc(VkDevice dev, VkPipelineCache dst, uint32_t n,
+                                         const VkPipelineCache* srcs) {
+    (void)dev;
+    assert(n == 1 && srcs != NULL);
+    mock_pc_merges++;
+    mock_last_merge_dst = dst;
+    mock_last_merge_src = srcs[0];
+    return VK_SUCCESS;
+}
+static VkResult VKAPI_CALL mock_get_pc_data(VkDevice dev, VkPipelineCache cache, size_t* size,
+                                            void* data) {
+    (void)dev; (void)cache; (void)data;
+    mock_pc_get_calls++;
+    if (size) *size = 16;
+    return VK_SUCCESS;
+}
+static void VKAPI_CALL mock_destroy_pipe(VkDevice dev, VkPipeline p, const VkAllocationCallbacks* a) {
+    (void)dev; (void)p; (void)a;
+}
+
 int main(void) {
     repeated_draws();
     submissions();
@@ -1277,5 +1312,120 @@ int main(void) {
         map_take(&devices, H(fbd.handle));
         pthread_mutex_destroy(&fbd.lock);
         puts("Vulkan adapter: framebuffer cache reuse and eviction passed");
+    }
+
+    // Dead-entry-aware flush_uds_if_view and O(1) flush_uds_if_set: destroying a view whose
+    // deferred write was already overwritten by a newer write to the same slot must not flush,
+    // and an unrelated set write must not flush either.
+    {
+        mock_uds_flush_calls = 0;
+        Device ud = {.handle = (VkDevice)(uintptr_t)0x8001,
+                     .coalesce_uds = 1,
+                     .UpdateDescriptorSets = mock_count_uds,
+                     .DestroyImageView = fb_test_noop_destroy_view};
+        pthread_mutex_init(&ud.uds_lock, NULL);
+        atomic_init(&ud.uds_pending, 0);
+        map_put(&devices, H(ud.handle), &ud);
+
+        VkDescriptorSet set1 = (VkDescriptorSet)(uintptr_t)0x9001;
+        VkDescriptorSet set0 = (VkDescriptorSet)(uintptr_t)0x9002;
+        VkImageView v_dead = (VkImageView)(uintptr_t)0x9101;
+        VkImageView v_live = (VkImageView)(uintptr_t)0x9102;
+        VkDescriptorImageInfo ii_dead = {VK_NULL_HANDLE, v_dead, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorImageInfo ii_live = {VK_NULL_HANDLE, v_live, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet w1 = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set1, 0, 5, 1,
+                                   VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii_dead, NULL, NULL};
+        VkWriteDescriptorSet w2 = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set1, 0, 5, 1,
+                                   VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii_live, NULL, NULL};
+        UpdateDescriptorSets(ud.handle, 1, &w1, 0, NULL);
+        UpdateDescriptorSets(ud.handle, 1, &w2, 0, NULL);
+        assert(mock_uds_flush_calls == 0);
+
+        // Unrelated set (e.g. set 0 buffer write) must not flush set 1.
+        flush_uds_if_set(&ud, set0);
+        assert(mock_uds_flush_calls == 0);
+
+        // Superseded view must not flush.
+        DestroyImageView(ud.handle, v_dead, NULL);
+        assert(mock_uds_flush_calls == 0);
+
+        // Live view must flush before destruction.
+        DestroyImageView(ud.handle, v_live, NULL);
+        assert(mock_uds_flush_calls == 1);
+
+        map_take(&devices, H(ud.handle));
+        free(ud.uds_entries);
+        free(ud.uds_infos);
+        free(ud.uds_writes);
+        pthread_mutex_destroy(&ud.uds_lock);
+        puts("Vulkan adapter: dead-entry UDS flush skipping passed");
+    }
+
+    // Pipeline cache persistence and Maleoon 910 default-variant pre-warming.
+    {
+        mock_pc_merges = mock_pc_get_calls = mock_gfx_pipe_calls = 0;
+        mock_last_merge_dst = mock_last_merge_src = VK_NULL_HANDLE;
+        Physical mp = {.adapted = 1, .coalesce_uds = 1};
+        Device md = {.handle = (VkDevice)(uintptr_t)0x8002,
+                     .physical = &mp,
+                     .pipe_cache = (VkPipelineCache)(uintptr_t)0x8200,
+                     .coalesce_uds = 1,
+                     .CreatePipelineCache = mock_create_pc,
+                     .GetPipelineCacheData = mock_get_pc_data,
+                     .MergePipelineCaches = mock_merge_pc,
+                     .CreateGraphicsPipelines = mock_create_gfx_pipes,
+                     .DestroyPipeline = mock_destroy_pipe};
+        pthread_rwlock_init(&md.pipe_cache_rwlock, NULL);
+        md.pipe_cache_lock_init = 1;
+        atomic_init(&md.pipe_cache_dirty, 0);
+        map_put(&devices, H(md.handle), &md);
+
+        // Loading a non-empty disk cache merges into device pipe_cache.
+        uint8_t blob[4] = {1, 2, 3, 4};
+        VkPipelineCacheCreateInfo pcci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, NULL, 0,
+                                          sizeof blob, blob};
+        VkPipelineCache caller_cache = VK_NULL_HANDLE;
+        assert(CreatePipelineCache(md.handle, &pcci, NULL, &caller_cache) == VK_SUCCESS);
+        assert(mock_pc_merges == 1 && mock_last_merge_dst == md.pipe_cache &&
+               mock_last_merge_src == caller_cache);
+
+        // Creating an extended-dynamic-state pipeline on Maleoon pre-warms its default variant.
+        VkDynamicState ds_list[2] = {VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT};
+        VkPipelineDynamicStateCreateInfo dyn_info = {
+            VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, NULL, 0, 2, ds_list};
+        VkPipelineInputAssemblyStateCreateInfo ia = {
+            VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0,
+            VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
+        VkPipelineViewportStateCreateInfo vs = {
+            VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, NULL, 0, 1, NULL, 1, NULL};
+        VkPipelineRasterizationStateCreateInfo rs = {
+            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, NULL, 0, VK_FALSE, VK_FALSE,
+            VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, VK_FALSE,
+            0.0f, 0.0f, 0.0f, 1.0f};
+        VkGraphicsPipelineCreateInfo gpci = {
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            .pInputAssemblyState = &ia,
+            .pViewportState = &vs,
+            .pRasterizationState = &rs,
+            .pDynamicState = &dyn_info,
+            .renderPass = (VkRenderPass)(uintptr_t)0x7777,
+        };
+        VkPipeline pipe = VK_NULL_HANDLE;
+        assert(CreateGraphicsPipelines(md.handle, caller_cache, 1, &gpci, NULL, &pipe) == VK_SUCCESS);
+        assert(pipe != VK_NULL_HANDLE && mock_gfx_pipe_calls == 1);
+        assert(atomic_load_explicit(&md.pipe_cache_dirty, memory_order_acquire) == 1);
+
+        // Exporting pipeline cache data merges dirty device pipe_cache back into caller cache once.
+        size_t sz = 0;
+        assert(GetPipelineCacheData(md.handle, caller_cache, &sz, NULL) == VK_SUCCESS);
+        assert(sz == 16 && mock_pc_merges == 2 && mock_last_merge_dst == caller_cache &&
+               mock_last_merge_src == md.pipe_cache);
+        assert(GetPipelineCacheData(md.handle, caller_cache, &sz, NULL) == VK_SUCCESS);
+        assert(mock_pc_merges == 2 && mock_pc_get_calls == 2);
+
+        DestroyPipeline(md.handle, pipe, NULL);
+        map_take(&devices, H(md.handle));
+        pthread_rwlock_destroy(&md.pipe_cache_rwlock);
+        puts("Vulkan adapter: pipeline cache persistence and Maleoon pre-warming passed");
     }
 }

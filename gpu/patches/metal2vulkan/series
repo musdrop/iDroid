@@ -130,3 +130,5 @@ Make-bresenhamLines-optional-on-the-runtime-floor.patch
 Make-shaderDemoteToHelperInvocation-optional-on-the-.patch
 Runtime-cap-idle-pool-allocation-age-at-IDLE_MAX_AGE.patch
 Runtime-skip-Adreno-fetch-splits-on-Maleoon.patch
+Link-avoid-packing-varyings-when-unpacked-locations-.patch
+Runtime-skip-null-descriptor-tail-writes-on-Maleoon.patch

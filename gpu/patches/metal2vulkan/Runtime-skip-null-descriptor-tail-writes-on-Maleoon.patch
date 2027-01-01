@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: musdrop <musdrop@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 03:25:57 +0800
+Subject: [PATCH] Runtime: skip null-descriptor tail writes on Maleoon
+
+Arrays::update() appends up to three non-contiguous trailing null-descriptor
+writes (SAMPLED_NULL at slot 65536, STORAGE_NULL at slot 131071, PLANE_NULL
+at slot 0) to work around a precise-occlusion-query quirk on another GPU.
+
+On Huawei Maleoon 910 (vendor_id 0x19e5), vkUpdateDescriptorSets flushes the
+entire 135k-slot bindless descriptor set per VkWriteDescriptorSet (~170-310 us
+each), so those distant tail writes add redundant full-set flushes on every
+deferred batch. Skip them on Huawei Maleoon.
+
+Upstream-Status: Inappropriate [device workaround]
+Signed-off-by: musdrop <musdrop@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/arrays.rs | 17 +++++++++++++++++
+ crates/metal2vulkan-runtime/src/device.rs |  5 ++++-
+ 2 files changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
+index 318715d..1635dad 100644
+--- a/crates/metal2vulkan-runtime/src/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/arrays.rs
+@@ -859,6 +859,10 @@ pub(crate) struct Arrays {
+     pub(crate) compare: vk::Sampler,
+     /// Optional fetch-tail elements past [`SAMPLED_ELEMENTS`] in set 1's sampled-texture array.
+     pub(crate) fetch_elements: u32,
++    /// Skip appending trailing null-descriptor writes (`SAMPLED_NULL`, `STORAGE_NULL`,
++    /// `PLANE_NULL`) after image-array updates on Huawei Maleoon, where every separate
++    /// `VkWriteDescriptorSet` flushes the full 135k-slot descriptor set.
++    skip_null_tail: bool,
+     /// Fallback zeroed views where `VK_EXT_robustness2::nullDescriptor` is absent.
+     fallback: Option<NullFallback>,
+     occupancy: Option<Mutex<Occupancy>>,
+@@ -910,6 +914,10 @@ impl Arrays {
+         arrays
+     }
+ 
++    pub(crate) fn set_skip_null_tail(&mut self, skip: bool) {
++        self.skip_null_tail = skip;
++    }
++
+     pub(crate) fn null_sampled(&self) -> vk::ImageView {
+         self.fallback
+             .map_or(vk::ImageView::null(), |f| f.sampled_view)
+@@ -1367,6 +1375,14 @@ impl Arrays {
+     /// grants' lock is held, which synchronizes the call's host access to both sets and to the
+     /// null elements.
+     unsafe fn update(&self, device: &ash::Device, writes: &[vk::WriteDescriptorSet<'_>]) {
++        if self.skip_null_tail {
++            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++            self.record(writes);
++            // SAFETY: the caller's contract; the grants' lock is held.
++            unsafe { device.update_descriptor_sets(writes, &[]) };
++            self.wrote();
++            return;
++        }
+         // The set of each image array whose last write names a view: the sampled textures', the
+         // storage textures', the second planes'.
+         let mut views = [None; 3];
+@@ -2177,6 +2193,7 @@ impl Made {
+             fallback: self.fallback,
+             writes: AtomicU64::new(0),
+             fetch_elements,
++            skip_null_tail: false,
+             grants: Mutex::new(grants),
+             tables: IndexTables::default(),
+             samplers: Mutex::new(
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 38aa325..c034d38 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1030,7 +1030,7 @@ impl Device {
+                 (window, buffers, planes, inputs, fetch_elements),
+             )
+         };
+-        let (memory_types, exports, done, arrays, layouts) = match made {
++        let (memory_types, exports, done, mut arrays, layouts) = match made {
+             Ok(made) => made,
+             Err(error) => {
+                 // SAFETY: nothing made from the device is left.
+@@ -1038,6 +1038,9 @@ impl Device {
+                 return Err(error);
+             }
+         };
++        if properties.vendor_id == 0x19e5 {
++            arrays.set_skip_null_tail(true);
++        }
+ 
+         let (layout, planes_layout, inputs_layout, kernel_layouts) = layouts;
+ 

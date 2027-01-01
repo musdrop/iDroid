@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: musdrop <musdrop@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 03:25:48 +0800
+Subject: [PATCH] Link: avoid packing varyings when unpacked locations fit
+
+Huawei Maleoon 910's SPIR-V interface linker fails to match multiple
+OpVariable varyings packed into the same Location with distinct Component
+decorations, logging "Interface match corresponding output is not found,
+var name _17/_18/_23/_24, relation location 0" on Chromium/Electron Skia
+shaders and corrupting fragment coverage and drop-shadow inputs.
+
+Assign each varying its own Location (Component 0) with fragment-read
+varyings placed first whenever the unpacked layout satisfies the device's
+output/input component limits (and mesh output memory limits), falling
+back to component packing only when dense numbering exceeds the limits.
+Bump SEMANTICS_VERSION so cached linked pipelines regenerate cleanly.
+
+Upstream-Status: Inappropriate [device workaround]
+Signed-off-by: musdrop <musdrop@users.noreply.github.com>
+---
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ .../src/pipeline/link/varyings.rs             | 32 +++++++++++++++++--
+ 2 files changed, 30 insertions(+), 4 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index f3c5d0a..e9df141 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -58,7 +58,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2730;
++pub const SEMANTICS_VERSION: u32 = 2731;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/pipeline/link/varyings.rs b/crates/metal2vulkan/src/pipeline/link/varyings.rs
+index 486cd55..94499ab 100644
+--- a/crates/metal2vulkan/src/pipeline/link/varyings.rs
++++ b/crates/metal2vulkan/src/pipeline/link/varyings.rs
+@@ -451,13 +451,23 @@ pub fn assign(stages: &[&FunctionArtifact], p: &DeviceProfile) -> Result<Locatio
+         }
+     }
+     let varyings = varyings(vertex, mesh, fragment, p)?;
++    let out_limit = output_limit(stages);
++    let mesh_stage = stages.iter().find(|a| a.interface.stage == Stage::Mesh);
+     let placed = if packable(stages) {
+-        pack(&varyings)
++        let unpacked = place_unpacked(&varyings);
++        let fits = check_limits(&varyings, &unpacked, out_limit, p).is_ok()
++            && mesh_stage
++                .is_none_or(|m| check_mesh_memory(&m.interface, &varyings, &unpacked, p).is_ok());
++        if fits {
++            unpacked
++        } else {
++            pack(&varyings)
++        }
+     } else {
+         (0..varyings.len()).map(|i| (i as u32, 0)).collect()
+     };
+-    check_limits(&varyings, &placed, output_limit(stages), p)?;
+-    if let Some(m) = stages.iter().find(|a| a.interface.stage == Stage::Mesh) {
++    check_limits(&varyings, &placed, out_limit, p)?;
++    if let Some(m) = mesh_stage {
+         check_mesh_memory(&m.interface, &varyings, &placed, p)?;
+     }
+     for (v, at) in varyings.iter().zip(placed) {
+@@ -653,6 +663,22 @@ fn check_mesh_memory(
+     )
+ }
+ 
++/// Unpacked placement of `varyings` at distinct locations with `Component = 0`, placing
++/// fragment-read varyings ahead of unread vertex outputs to minimize fragment input locations.
++fn place_unpacked(varyings: &[Varying<'_>]) -> Vec<(u32, u32)> {
++    let mut placed = vec![(0, 0); varyings.len()];
++    let mut loc = 0u32;
++    for read in [true, false] {
++        for (i, v) in varyings.iter().enumerate() {
++            if v.read.is_some() == read {
++                placed[i] = (loc, 0);
++                loc += 1;
++            }
++        }
++    }
++    placed
++}
++
+ /// The packed placement of `varyings` (see the module docs), one `(location, component)` each.
+ fn pack(varyings: &[Varying<'_>]) -> Vec<(u32, u32)> {
+     // (numeric, interpolation, per primitive, next free component) of each location, by location.
