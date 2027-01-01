@@ -276,12 +276,14 @@ static void renderings_one_at_a_time(void) {
     map_take(&commands, H(&failed));
     atomic_fetch_add_explicit(&command_epoch, 1, memory_order_release);
 
-    for (PassEntry* e = device.pass_list; e;) {
-        PassEntry* next = e->next;
-        pthread_mutex_destroy(&e->recording);
-        free(e->key);
-        free(e);
-        e = next;
+    for (unsigned i = 0; i < PASS_BUCKETS; ++i) {
+        for (PassEntry* e = device.pass_buckets[i]; e;) {
+            PassEntry* next = e->next;
+            pthread_mutex_destroy(&e->recording);
+            free(e->key);
+            free(e);
+            e = next;
+        }
     }
 }
 
@@ -484,7 +486,205 @@ static void VKAPI_CALL mock_count_uds(VkDevice dev, uint32_t nw, const VkWriteDe
     mock_uds_flush_calls++;
 }
 
+static VkDescriptorImageInfo observed[65536];
+static unsigned image_writes, image_slots, counter_reads;
+static uint64_t completed;
+static VkResult counter_result, submit_result;
+
+static VkResult VKAPI_CALL alloc_array(VkDevice dev, const VkDescriptorSetAllocateInfo* info,
+                                       VkDescriptorSet* sets) {
+    assert(info->descriptorSetCount == 1);
+    sets[0] = (VkDescriptorSet)(uintptr_t)0x9822;
+    return VK_SUCCESS;
+}
+
+static VkResult VKAPI_CALL reset_array(VkDevice dev, VkDescriptorPool pool, VkDescriptorPoolResetFlags f) {
+    return VK_SUCCESS;
+}
+
+static VkResult VKAPI_CALL make_progress(VkDevice dev, const VkSemaphoreCreateInfo* info,
+                                         const VkAllocationCallbacks* a, VkSemaphore* out) {
+    *out = (VkSemaphore)(uintptr_t)0x9833;
+    return VK_SUCCESS;
+}
+
+static void VKAPI_CALL drop_progress(VkDevice dev, VkSemaphore sem, const VkAllocationCallbacks* a) {}
+
+static VkResult VKAPI_CALL read_progress(VkDevice dev, VkSemaphore sem, uint64_t* value) {
+    assert(H(sem) == 0x9833);
+    counter_reads++;
+    *value = completed;
+    return counter_result;
+}
+
+static VkResult VKAPI_CALL submit_array(VkQueue q, uint32_t n, const VkSubmitInfo* s, VkFence fence) {
+    if (n && s[0].commandBufferCount) assert(!queues_complete(map_get(&queues, H(q))));
+    return submit_result;
+}
+
+static void VKAPI_CALL write_array(VkDevice dev, uint32_t nw, const VkWriteDescriptorSet* w,
+                                   uint32_t nc, const VkCopyDescriptorSet* c) {
+    for (uint32_t i = 0; i < nw; ++i) {
+        if (w[i].descriptorType != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) continue;
+        assert(w[i].dstArrayElement + w[i].descriptorCount <= 65536);
+        image_writes++;
+        image_slots += w[i].descriptorCount;
+        memcpy(observed + w[i].dstArrayElement, w[i].pImageInfo, w[i].descriptorCount * sizeof *observed);
+    }
+    for (uint32_t i = 0; i < nc; ++i) observed[c[i].dstArrayElement] = observed[c[i].srcArrayElement];
+}
+
+static void sparse_images(Device* d, VkDescriptorSet set, unsigned n, unsigned step, uintptr_t base,
+                          unsigned expected, unsigned slots) {
+    image_writes = image_slots = counter_reads = 0;
+    for (unsigned i = n; i > 0; --i) {
+        VkDescriptorImageInfo value = {VK_NULL_HANDLE, (VkImageView)(base + i), VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 0, (i - 1) * step,
+                                  1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &value};
+        UpdateDescriptorSets(d->handle, 1, &w, 0, NULL);
+    }
+    flush_uds(d);
+    assert(image_writes == expected && image_slots == slots);
+    for (unsigned i = 0; i < n; ++i) {
+        assert(H(observed[i * step].imageView) == base + i + 1);
+        assert(observed[i * step].imageLayout == VK_IMAGE_LAYOUT_GENERAL);
+    }
+}
+
+static void bindless_images(void) {
+    Device d = {.handle = (VkDevice)(uintptr_t)0x9800, .coalesce_uds = 1,
+                .uds_lock = PTHREAD_MUTEX_INITIALIZER, .AllocateDescriptorSets = alloc_array,
+                .ResetDescriptorPool = reset_array, .CreateSemaphore = make_progress,
+                .DestroySemaphore = drop_progress, .GetSemaphoreCounterValue = read_progress,
+                .QueueSubmit = submit_array, .UpdateDescriptorSets = write_array,
+                .DestroyImageView = fb_test_noop_destroy_view};
+    VkQueue q = (VkQueue)(uintptr_t)0x9801, other = (VkQueue)(uintptr_t)0x9802;
+    map_put(&devices, H(d.handle), &d);
+    map_put(&queues, H(q), &d);
+    map_put(&queues, H(other), &d);
+    VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL,
+                                      (VkDescriptorPool)(uintptr_t)0x9811, 1};
+    VkDescriptorSet set;
+    assert(AllocateDescriptorSets(d.handle, &ai, &set) == VK_SUCCESS);
+    VkDescriptorImageInfo* fill = calloc(65536, sizeof *fill);
+    for (unsigned i = 0; i < 65536; ++i)
+        fill[i] = (VkDescriptorImageInfo){VK_NULL_HANDLE, (VkImageView)(uintptr_t)7,
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet init = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 0, 0, 65536,
+                                 VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fill};
+    UpdateDescriptorSets(d.handle, 1, &init, 0, NULL);
+    VkDescriptorImageInfo mid = {VK_NULL_HANDLE, (VkImageView)(uintptr_t)33, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet mixed[] = {
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 0, 2, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &mid},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 5, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER}};
+    UpdateDescriptorSets(d.handle, 2, mixed, 0, NULL);
+    sparse_images(&d, set, 23, 4, 100, 1, 89);
+    assert(d.stat_uds_joined == 22);
+    for (unsigned i = 1; i < 89; i++) if (i % 4) {
+        assert(H(observed[i].imageView) == (i == 2 ? 33 : 7));
+        assert(observed[i].imageLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+    sparse_images(&d, set, 23, 4, 100, 0, 0);
+    assert(d.stat_uds_skipped == 23);
+
+    VkSemaphoreTypeCreateInfo type = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, NULL, VK_SEMAPHORE_TYPE_TIMELINE};
+    VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
+    VkSemaphoreSubmitInfo sig = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .value = 1,
+                                 .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+    assert(CreateSemaphore(d.handle, &sci, NULL, &sig.semaphore) == VK_SUCCESS);
+    VkCommandBufferSubmitInfo cmd = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+                                     .commandBuffer = (VkCommandBuffer)(uintptr_t)0x9844};
+    VkSubmitInfo2 batch = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1,
+                           .pCommandBufferInfos = &cmd, .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &sig};
+    assert(QueueSubmit2(q, 1, &batch, VK_NULL_HANDLE) == VK_SUCCESS);
+    sparse_images(&d, set, 23, 4, 200, 23, 23);
+    assert(counter_reads == 1 && d.stat_uds_busy == 1);
+    VkDescriptorImageInfo contiguous[] = {observed[4], observed[1], observed[2], observed[3], observed[0]};
+    VkWriteDescriptorSet run = init;
+    run.descriptorCount = 5;
+    run.pImageInfo = contiguous;
+    image_writes = image_slots = counter_reads = 0;
+    UpdateDescriptorSets(d.handle, 1, &run, 0, NULL);
+    flush_uds(&d);
+    assert(image_writes == 1 && image_slots == 5 && !counter_reads);
+    assert(d.stat_uds_skipped == 23 && d.stat_uds_joined == 22);
+    completed = 1;
+    counter_result = VK_ERROR_DEVICE_LOST;
+    sparse_images(&d, set, 2, 4, 300, 2, 2);
+    counter_result = VK_SUCCESS;
+    assert(QueueSubmit2(q, 0, NULL, VK_NULL_HANDLE) == VK_SUCCESS);
+    sparse_images(&d, set, 2, 4, 400, 1, 5);
+    sig.value = 2;
+    assert(QueueSubmit2(other, 1, &batch, VK_NULL_HANDLE) == VK_SUCCESS);
+    sparse_images(&d, set, 2, 4, 500, 2, 2);
+    completed = 2;
+    DestroyImageView(d.handle, mid.imageView, NULL);
+    sparse_images(&d, set, 2, 4, 600, 2, 2);
+    image_writes = 0;
+    UpdateDescriptorSets(d.handle, 1, mixed, 0, NULL);
+    flush_uds(&d);
+    assert(image_writes == 1);  // Same numeric handle, new view.
+    sparse_images(&d, set, 2, 4, 700, 1, 5);
+    sparse_images(&d, set, 2, UDS_GAP + 2, 800, 2, 2);
+    sparse_images(&d, set, 2, 65535, 900, 2, 2);
+    sparse_images(&d, set, 11, UDS_GAP + 1, 1000, 3, 11 + UDS_PADDING);
+
+    // Compare with sequential updates, including overlapping writes, hash
+    // collisions, repeated fallback views and a mixture of layouts.
+    memcpy(fill, observed, sizeof observed);
+    unsigned seed = 9;
+    for (unsigned round = 0; round < 100; ++round) {
+        for (unsigned i = 0; i < 80; ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            unsigned idx = (seed >> 16) % 1024;
+            VkDescriptorImageInfo x = {VK_NULL_HANDLE, (VkImageView)(uintptr_t)(7 + (seed >> 8) % 61),
+                (seed & 1) ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkWriteDescriptorSet w = init;
+            w.dstArrayElement = idx;
+            w.descriptorCount = 1;
+            w.pImageInfo = &x;
+            fill[idx] = x;
+            UpdateDescriptorSets(d.handle, 1, &w, 0, NULL);
+        }
+        flush_uds(&d);
+        for (unsigned i = 0; i < 1024; ++i) {
+            assert(observed[i].imageView == fill[i].imageView);
+            assert(observed[i].imageLayout == fill[i].imageLayout);
+        }
+    }
+    DestroySemaphore(d.handle, sig.semaphore, NULL);
+    assert(CreateSemaphore(d.handle, &sci, NULL, &sig.semaphore) == VK_SUCCESS);
+    sparse_images(&d, set, 2, 4, 1100, 2, 2);
+    assert(!counter_reads);
+    sig.value = 3;
+    submit_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+    assert(QueueSubmit2(q, 1, &batch, VK_NULL_HANDLE) == submit_result);
+    submit_result = VK_SUCCESS;
+    assert(!queues_complete(&d));
+    VkCopyDescriptorSet copy = {VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, NULL, set, 0, 4, set, 0, 0, 1};
+    UpdateDescriptorSets(d.handle, 0, NULL, 1, &copy);
+    assert(!mirror_set(&d, set));
+    sparse_images(&d, set, 2, 4, 1100, 2, 2);
+    assert(ResetDescriptorPool(d.handle, ai.descriptorPool, 0) == VK_SUCCESS);
+    assert(AllocateDescriptorSets(d.handle, &ai, &set) == VK_SUCCESS);
+    UpdateDescriptorSets(d.handle, 1, &init, 0, NULL);
+    assert(mirror_set(&d, set)->arrays[0]);
+    assert(ResetDescriptorPool(d.handle, ai.descriptorPool, 0) == VK_SUCCESS);
+    assert(!mirror_set(&d, set));
+    DestroySemaphore(d.handle, sig.semaphore, NULL);
+    map_take(&queues, H(other));
+    map_take(&queues, H(q));
+    map_take(&devices, H(d.handle));
+    free(fill);
+    free(d.uds_entries);
+    free(d.uds_infos);
+    free(d.uds_writes);
+    pthread_mutex_destroy(&d.uds_lock);
+    puts("Vulkan adapter: bindless image contents, queue progress, reuse and bounds passed");
+}
+
 static unsigned mock_pc_merges, mock_pc_get_calls;
+static VkResult merge_result;
 static VkPipelineCache mock_last_merge_dst, mock_last_merge_src;
 static VkResult VKAPI_CALL mock_create_pc(VkDevice dev, const VkPipelineCacheCreateInfo* info,
                                           const VkAllocationCallbacks* alloc, VkPipelineCache* out) {
@@ -499,7 +699,7 @@ static VkResult VKAPI_CALL mock_merge_pc(VkDevice dev, VkPipelineCache dst, uint
     mock_pc_merges++;
     mock_last_merge_dst = dst;
     mock_last_merge_src = srcs[0];
-    return VK_SUCCESS;
+    return merge_result;
 }
 static VkResult VKAPI_CALL mock_get_pc_data(VkDevice dev, VkPipelineCache cache, size_t* size,
                                             void* data) {
@@ -513,6 +713,7 @@ static void VKAPI_CALL mock_destroy_pipe(VkDevice dev, VkPipeline p, const VkAll
 }
 
 int main(void) {
+    bindless_images();
     repeated_draws();
     submissions();
     puts("Vulkan adapter: repeated draws, state reset and submission batches passed");
@@ -1036,7 +1237,8 @@ int main(void) {
         };
         VkDescriptorImageInfo infos[7];
         VkWriteDescriptorSet writes[7];
-        uint32_t nw = coalesce_pending_uds(entries, 7, infos, writes);
+        Device plain = {0};
+        uint32_t nw = coalesce_pending_uds(&plain, entries, 7, infos, 7, writes);
         assert(nw == 4);
         assert(writes[0].dstSet == s1 && writes[0].dstBinding == 0 &&
                writes[0].dstArrayElement == 10 && writes[0].descriptorCount == 3);
@@ -1390,9 +1592,12 @@ int main(void) {
                mock_last_merge_src == caller_cache);
 
         // Creating an extended-dynamic-state pipeline on Maleoon pre-warms its default variant.
-        VkDynamicState ds_list[2] = {VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT};
+        VkDynamicState ds_list[] = {VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT,
+                                    VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
+                                    VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_STENCIL_OP,
+                                    VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE};
         VkPipelineDynamicStateCreateInfo dyn_info = {
-            VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, NULL, 0, 2, ds_list};
+            VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, NULL, 0, 8, ds_list};
         VkPipelineInputAssemblyStateCreateInfo ia = {
             VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0,
             VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
@@ -1414,6 +1619,45 @@ int main(void) {
         assert(CreateGraphicsPipelines(md.handle, caller_cache, 1, &gpci, NULL, &pipe) == VK_SUCCESS);
         assert(pipe != VK_NULL_HANDLE && mock_gfx_pipe_calls == 1);
         assert(atomic_load_explicit(&md.pipe_cache_dirty, memory_order_acquire) == 1);
+        Pipe* p = map_get(&pipes, H(pipe));
+        State draw = {.front = VK_FRONT_FACE_CLOCKWISE, .depth_write = 1, .depth_compare = VK_COMPARE_OP_LESS};
+        draw.stencil[0][1] = VK_STENCIL_OP_REPLACE;
+        VkPipeline warmed = variant(p, &draw);
+        draw.viewports = 1;
+        assert(variant(p, &draw) == warmed && mock_gfx_pipe_calls == 1);
+        assert(md.stat_prewarms == 1 && md.stat_draw_compile_ns == 0);
+        draw.front = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        assert(variant(p, &draw) != warmed);
+        draw.front = VK_FRONT_FACE_CLOCKWISE;
+        draw.depth_test = 1;
+        VkPipeline depth = variant(p, &draw);
+        draw.depth_compare = VK_COMPARE_OP_GREATER;
+        assert(variant(p, &draw) != depth);
+        draw.depth_test = 0;
+        assert(variant(p, &draw) == warmed);
+        draw.stencil_test = 1;
+        VkPipeline stencil = variant(p, &draw);
+        draw.stencil[0][1] = VK_STENCIL_OP_ZERO;
+        assert(variant(p, &draw) != stencil && mock_gfx_pipe_calls == 6);
+        assert(md.stat_variants == 6 && md.stat_prewarms == 1);
+
+        // Static enables still make the corresponding dynamic values significant.
+        DestroyPipeline(md.handle, pipe, NULL);
+        VkPipelineDepthStencilStateCreateInfo fixed = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+            .depthTestEnable = VK_TRUE, .stencilTestEnable = VK_TRUE};
+        gpci.pDepthStencilState = &fixed;
+        dyn_info.dynamicStateCount = 6;
+        assert(CreateGraphicsPipelines(md.handle, caller_cache, 1, &gpci, NULL, &pipe) == VK_SUCCESS);
+        p = map_get(&pipes, H(pipe));
+        draw.stencil_test = 0;
+        VkPipeline active = variant(p, &draw);
+        draw.depth_write = 0;
+        assert(variant(p, &draw) != active);
+        draw.depth_write = 1;
+        draw.stencil[0][1] = VK_STENCIL_OP_INVERT;
+        assert(variant(p, &draw) != active);
+        puts("Vulkan adapter: Metal prewarm, depth, stencil and winding variants passed");
 
         // Exporting pipeline cache data merges dirty device pipe_cache back into caller cache once.
         size_t sz = 0;
@@ -1422,6 +1666,13 @@ int main(void) {
                mock_last_merge_src == md.pipe_cache);
         assert(GetPipelineCacheData(md.handle, caller_cache, &sz, NULL) == VK_SUCCESS);
         assert(mock_pc_merges == 2 && mock_pc_get_calls == 2);
+        md.pipe_cache_dirty = 1;
+        merge_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+        assert(GetPipelineCacheData(md.handle, caller_cache, &sz, NULL) == VK_SUCCESS);
+        assert(md.pipe_cache_dirty && mock_pc_merges == 3);
+        merge_result = VK_SUCCESS;
+        assert(GetPipelineCacheData(md.handle, caller_cache, &sz, NULL) == VK_SUCCESS);
+        assert(!md.pipe_cache_dirty && mock_pc_merges == 4);
 
         DestroyPipeline(md.handle, pipe, NULL);
         map_take(&devices, H(md.handle));

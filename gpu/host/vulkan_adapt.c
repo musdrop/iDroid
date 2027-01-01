@@ -347,6 +347,21 @@ typedef struct FbEntry {
     VkFramebuffer fb;
 } FbEntry;
 
+// The runtime allocates the bindless sets one at a time. Other sets can always use
+// ordinary coalescing. All of this state is protected by uds_lock.
+typedef struct {
+    VkDescriptorPool pool;
+    VkDescriptorSet set;
+    struct UdsArray* arrays[2];
+} UdsSet;
+
+typedef struct {
+    VkQueue queue;
+    VkSemaphore progress;
+    uint64_t value;
+    int submitting;
+} UdsQueue;
+
 typedef struct Device {
     VkDevice handle;
     Physical* physical;
@@ -370,11 +385,15 @@ typedef struct Device {
     uint32_t uds_nsets;
     void* uds_entries;
     VkDescriptorImageInfo* uds_infos;
-    uint32_t uds_infos_cap;
     VkWriteDescriptorSet* uds_writes;
-    uint32_t uds_writes_cap;
+    UdsSet mirrors[8];
+    UdsQueue submitted[8];
+    VkSemaphore timelines[32];
+    int extra_queues;
     _Atomic uint64_t stat_last_log_ns;
     _Atomic uint64_t stat_uds_flushes, stat_uds_writes, stat_uds_ns;
+    _Atomic uint64_t stat_uds_skipped, stat_uds_joined, stat_uds_busy, stat_uds_max_ns;
+    _Atomic uint64_t stat_draw_compile_ns, stat_draw_compile_max_ns;
     _Atomic uint64_t stat_submits, stat_submit_ns, stat_submit_max_ns;
     _Atomic uint64_t stat_variants, stat_prewarms, stat_variant_ns, stat_variant_max_ns;
     _Atomic uint64_t stat_fb_hits, stat_fb_misses;
@@ -584,13 +603,14 @@ static void VKAPI_CALL CmdWriteTimestamp2(VkCommandBuffer cb, VkPipelineStageFla
 
 static Map queues = MAP_INIT;
 static inline void flush_uds(Device* d);
+static UdsQueue* before_submit(Device* d, VkQueue q, const VkSubmitInfo2* last);
 static void maybe_log_stats(Device* d, uint64_t now);
 
 static VkResult VKAPI_CALL QueueSubmit2(VkQueue q, uint32_t n, const VkSubmitInfo2* s,
                                         VkFence fence) {
     Device* d = map_get(&queues, H(q));
-    if (d) flush_uds(d);
     if (!n) {
+        flush_uds(d);
         uint64_t t0 = (d && d->coalesce_uds) ? adapt_now_ns() : 0;
         VkResult r0 = d->QueueSubmit(q, 0, NULL, fence);
         if (t0) {
@@ -653,8 +673,19 @@ static VkResult VKAPI_CALL QueueSubmit2(VkQueue q, uint32_t n, const VkSubmitInf
                                                 NULL, w, wv, g, sv};
         subs[i] = (VkSubmitInfo){VK_STRUCTURE_TYPE_SUBMIT_INFO, &tl[i], w, ws, wm, c, cbs, g, ss};
     }
-    uint64_t t0 = (d && d->coalesce_uds) ? adapt_now_ns() : 0;
+    UdsQueue* marker = NULL;
+    if (d->coalesce_uds) {
+        if (commands_count) marker = before_submit(d, q, &s[n - 1]);
+        else flush_uds(d);
+    }
+    uint64_t t0 = d->coalesce_uds ? adapt_now_ns() : 0;
     r = d->QueueSubmit(q, n, subs, fence);
+    if (marker) {
+        pthread_mutex_lock(&d->uds_lock);
+        if (r != VK_SUCCESS) marker->progress = VK_NULL_HANDLE;
+        marker->submitting = 0;
+        pthread_mutex_unlock(&d->uds_lock);
+    }
     if (t0) {
         uint64_t t1 = adapt_now_ns();
         uint64_t dt = t1 > t0 ? t1 - t0 : 0;
@@ -767,8 +798,152 @@ static int cmp_pending_uds(const void* a, const void* b) {
     return x->seq < y->seq ? -1 : (x->seq > y->seq ? 1 : 0);
 }
 
-static uint32_t coalesce_pending_uds(PendingUds* e, uint32_t n, VkDescriptorImageInfo* infos,
-                                     VkWriteDescriptorSet* writes) {
+// Only mirror the large, fully initialized image arrays. Slot zero in a chain means
+// end, so links use index + 1. The common initial view stays out of the chains.
+typedef struct {
+    VkImageView view;
+    VkImageLayout layout;
+    uint32_t next;
+} UdsSlot;
+
+typedef struct UdsArray {
+    VkImageView initial;
+    uint32_t count, type;
+    uint32_t heads[1024];
+    UdsSlot slots[];
+} UdsArray;
+
+static UdsSet* mirror_set(Device* d, VkDescriptorSet set) {
+    for (unsigned i = 0; i < 8; ++i)
+        if (d->mirrors[i].set == set) return &d->mirrors[i];
+    return NULL;
+}
+
+static void forget_set(UdsSet* s) {
+    free(s->arrays[0]);
+    free(s->arrays[1]);
+    *s = (UdsSet){0};
+}
+
+static VkResult VKAPI_CALL AllocateDescriptorSets(VkDevice dev, const VkDescriptorSetAllocateInfo* i,
+                                                  VkDescriptorSet* sets) {
+    Device* d = device_of(dev);
+    VkResult r = d->AllocateDescriptorSets(dev, i, sets);
+    if (r == VK_SUCCESS && d->coalesce_uds && i->descriptorSetCount == 1) {
+        pthread_mutex_lock(&d->uds_lock);
+        UdsSet* s = mirror_set(d, VK_NULL_HANDLE);
+        if (s) *s = (UdsSet){.set = sets[0], .pool = i->descriptorPool};
+        pthread_mutex_unlock(&d->uds_lock);
+    }
+    return r;
+}
+
+static void remember_image(UdsArray* a, uint32_t idx, VkDescriptorImageInfo info) {
+    UdsSlot* slot = &a->slots[idx];
+    if (slot->view != info.imageView) {
+        if (slot->view && slot->view != a->initial) {
+            uint32_t* link = &a->heads[hash64(H(slot->view)) & 1023];
+            while (*link && *link != idx + 1) link = &a->slots[*link - 1].next;
+            if (*link) *link = slot->next;
+        }
+        if (info.imageView && info.imageView != a->initial) {
+            uint32_t* head = &a->heads[hash64(H(info.imageView)) & 1023];
+            slot->next = *head;
+            *head = idx + 1;
+        }
+        slot->view = info.imageView;
+    }
+    slot->layout = info.imageLayout;
+}
+
+static void forget_view(Device* d, VkImageView view) {
+    if (!view) return;
+    for (unsigned i = 0; i < 8; i++) for (unsigned b = 0; b < 2; b++) {
+        UdsArray** ptr = &d->mirrors[i].arrays[b];
+        UdsArray* a = *ptr;
+        if (!a) continue;
+        if (view == a->initial) {
+            free(a);
+            *ptr = NULL;
+            continue;
+        }
+        uint32_t* link = &a->heads[hash64(H(view)) & 1023];
+        while (*link) {
+            UdsSlot* slot = &a->slots[*link - 1];
+            if (slot->view != view) {
+                link = &slot->next;
+                continue;
+            }
+            *link = slot->next;
+            *slot = (UdsSlot){.layout = VK_IMAGE_LAYOUT_MAX_ENUM};
+        }
+    }
+}
+
+// A direct update may mix images with texel buffers. Keep the translated images,
+// including the runtime's fallback views on devices without nullDescriptor.
+static void mirror_direct(Device* d, const VkWriteDescriptorSet* w) {
+    if (w->dstBinding > 1 || (w->descriptorType != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+                              w->descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)) return;
+    UdsSet* s = mirror_set(d, w->dstSet);
+    if (!s) return;
+    UdsArray** ptr = &s->arrays[w->dstBinding];
+    UdsArray* a = *ptr;
+    uint32_t n = w->descriptorCount, start = w->dstArrayElement;
+    if (w->pNext || (a && (a->type != w->descriptorType || start > a->count || n > a->count - start))) {
+        free(a);
+        *ptr = NULL;
+        return;
+    }
+    if (!a && !start && n >= 65536 && n <= 135168) {
+        a = calloc(1, sizeof *a + n * sizeof *a->slots);
+        if (!a) return;
+        *ptr = a;
+        a->count = n;
+        a->type = w->descriptorType;
+        a->initial = w->pImageInfo[0].imageView;
+    }
+    if (a) for (uint32_t j = 0; j < n; j++) remember_image(a, start + j, w->pImageInfo[j]);
+}
+
+// UPDATE_UNUSED_WHILE_PENDING does not allow rewriting even an identical descriptor
+// that a pending draw reads. Check every queue's last ALL_COMMANDS signal once per
+// batch, without waiting. A missing completion marker always disables gap filling.
+static int queues_complete(Device* d) {
+    if (d->extra_queues || !d->GetSemaphoreCounterValue) return 0;
+    for (unsigned i = 0; i < 8 && d->submitted[i].queue; i++) {
+        UdsQueue* q = &d->submitted[i];
+        uint64_t value;
+        if (q->submitting || !q->progress ||
+            d->GetSemaphoreCounterValue(d->handle, q->progress, &value) != VK_SUCCESS ||
+            value < q->value) return 0;
+    }
+    return 1;
+}
+
+enum { UDS_BATCH = 4096, UDS_PADDING = 4096, UDS_GAP = 512 };
+
+// Reserve enough to flush before deferring any writes. If growth fails the
+// previous batch is still flushable and the new update can go straight through.
+static int reserve_uds(Device* d, uint32_t n) {
+    if (n <= d->uds_cap) return 1;
+    uint32_t cap = 512;
+    while (cap < n) cap *= 2;
+    PendingUds* entries = realloc(d->uds_entries, cap * sizeof *entries);
+    if (!entries) return 0;
+    d->uds_entries = entries;
+    VkWriteDescriptorSet* writes = realloc(d->uds_writes, cap * sizeof *writes);
+    if (!writes) return 0;
+    d->uds_writes = writes;
+    VkDescriptorImageInfo* infos = realloc(d->uds_infos, (cap + UDS_PADDING) * sizeof *infos);
+    if (!infos) return 0;
+    d->uds_infos = infos;
+    d->uds_cap = cap;
+    return 1;
+}
+
+static uint32_t coalesce_pending_uds(Device* d, PendingUds* e, uint32_t n, VkDescriptorImageInfo* infos,
+                                     uint32_t room, VkWriteDescriptorSet* writes) {
     if (!n) return 0;
     if (n > 1) qsort(e, n, sizeof *e, cmp_pending_uds);
     // Keep only the latest write for duplicate (set, binding, type, elem) entries.
@@ -781,44 +956,64 @@ static uint32_t coalesce_pending_uds(PendingUds* e, uint32_t n, VkDescriptorImag
             e[u++] = e[i];
         }
     }
-    uint32_t nw = 0;
-    for (uint32_t i = 0; i < u;) {
-        uint32_t start = i;
-        infos[i] = e[i].info;
-        i++;
-        while (i < u && e[i].set == e[start].set && e[i].binding == e[start].binding &&
-               e[i].type == e[start].type && e[i].elem == e[i - 1].elem + 1) {
-            infos[i] = e[i].info;
-            i++;
+    uint32_t nw = 0, used = 0, skipped = 0, joined = 0, unchanged = 0;
+    int idle = -1;
+    for (uint32_t i = 0; i < u; ++i) {
+        PendingUds* p = &e[i];
+        UdsSet* s = p->binding < 2 ? mirror_set(d, p->set) : NULL;
+        UdsArray* a = s ? s->arrays[p->binding] : NULL;
+        if (a && (p->type != a->type || p->elem >= a->count)) a = NULL;
+        VkWriteDescriptorSet* prev = nw ? &writes[nw - 1] : NULL;
+        int same = prev && prev->dstSet == p->set && prev->dstBinding == p->binding &&
+                   prev->descriptorType == p->type;
+        uint32_t gap = same ? p->elem - prev->dstArrayElement - prev->descriptorCount : 0;
+        if (a) {
+            UdsSlot old = a->slots[p->elem];
+            if (old.view == p->info.imageView && old.layout == p->info.imageLayout) {
+                skipped++;
+                unchanged++;
+                continue;
+            }
+            if (gap && gap <= UDS_GAP && gap <= room - used - (u - i)) {
+                // Unchanged slots explicitly written in this batch are safe even
+                // when busy. Keeping them can preserve a contiguous write.
+                int requested = gap == unchanged;
+                if (!requested && idle < 0) idle = queues_complete(d);
+                if (requested || idle == 1) {
+                    uint32_t j = 0;
+                    for (; j < gap; j++) {
+                        UdsSlot v = a->slots[p->elem - gap + j];
+                        if (v.layout == VK_IMAGE_LAYOUT_MAX_ENUM) break;
+                        infos[used + j] = (VkDescriptorImageInfo){VK_NULL_HANDLE, v.view, v.layout};
+                    }
+                    if (j == gap) {
+                        used += gap;
+                        prev->descriptorCount += gap;
+                        skipped -= unchanged;
+                        gap = 0;
+                        if (!requested) joined++;
+                    }
+                }
+            }
+            remember_image(a, p->elem, p->info);
         }
-        writes[nw++] = (VkWriteDescriptorSet){
-            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            NULL,
-            e[start].set,
-            e[start].binding,
-            e[start].elem,
-            i - start,
-            (VkDescriptorType)e[start].type,
-            &infos[start],
-            NULL,
-            NULL,
-        };
+        unchanged = 0;
+        if (same && !gap) prev->descriptorCount++;
+        else writes[nw++] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL,
+            p->set, p->binding, p->elem, 1, (VkDescriptorType)p->type, &infos[used], NULL, NULL};
+        infos[used++] = p->info;
     }
+    atomic_fetch_add_explicit(&d->stat_uds_skipped, skipped, memory_order_relaxed);
+    atomic_fetch_add_explicit(&d->stat_uds_joined, joined, memory_order_relaxed);
+    if (!idle) atomic_fetch_add_explicit(&d->stat_uds_busy, 1, memory_order_relaxed);
     return nw;
 }
 
 static void flush_uds_locked(Device* d) {
     uint32_t n = d->uds_count;
     if (!n) return;
-    if (n > d->uds_infos_cap) {
-        d->uds_infos_cap = n < 256 ? 256 : n * 2;
-        d->uds_infos = realloc(d->uds_infos, d->uds_infos_cap * sizeof *d->uds_infos);
-    }
-    if (n > d->uds_writes_cap) {
-        d->uds_writes_cap = n < 256 ? 256 : n * 2;
-        d->uds_writes = realloc(d->uds_writes, d->uds_writes_cap * sizeof *d->uds_writes);
-    }
-    uint32_t nw = coalesce_pending_uds((PendingUds*)d->uds_entries, n, d->uds_infos, d->uds_writes);
+    uint32_t nw = coalesce_pending_uds(d, d->uds_entries, n, d->uds_infos, n + UDS_PADDING,
+                                       d->uds_writes);
     d->uds_count = 0;
     d->uds_nsets = 0;
     if (nw) {
@@ -828,6 +1023,7 @@ static void flush_uds_locked(Device* d) {
         atomic_fetch_add_explicit(&d->stat_uds_flushes, 1, memory_order_relaxed);
         atomic_fetch_add_explicit(&d->stat_uds_writes, nw, memory_order_relaxed);
         atomic_fetch_add_explicit(&d->stat_uds_ns, dt, memory_order_relaxed);
+        atomic_max_u64(&d->stat_uds_max_ns, dt);
     }
     // Clear uds_pending only after the driver update finishes while still holding uds_lock,
     // so concurrent QueueSubmit2 / SignalSemaphore / DestroyImageView callers cannot bypass the
@@ -853,12 +1049,77 @@ static void maybe_log_stats(Device* d, uint64_t now) {
     uint64_t vm = atomic_exchange_explicit(&d->stat_variant_max_ns, 0, memory_order_relaxed);
     uint64_t fh = atomic_exchange_explicit(&d->stat_fb_hits, 0, memory_order_relaxed);
     uint64_t fm = atomic_exchange_explicit(&d->stat_fb_misses, 0, memory_order_relaxed);
+    uint64_t skip = atomic_exchange_explicit(&d->stat_uds_skipped, 0, memory_order_relaxed);
+    uint64_t join = atomic_exchange_explicit(&d->stat_uds_joined, 0, memory_order_relaxed);
+    uint64_t busy = atomic_exchange_explicit(&d->stat_uds_busy, 0, memory_order_relaxed);
+    uint64_t peak = atomic_exchange_explicit(&d->stat_uds_max_ns, 0, memory_order_relaxed);
+    uint64_t draw = atomic_exchange_explicit(&d->stat_draw_compile_ns, 0, memory_order_relaxed);
+    uint64_t worst = atomic_exchange_explicit(&d->stat_draw_compile_max_ns, 0, memory_order_relaxed);
     say("60s stats: uds=%llu flushes/%llu writes (%.1f ms), submit=%llu (%.1f ms, max %.1f ms), "
-        "variants=%llu (prewarm=%llu, %.1f ms, max %.1f ms), fb_cache=%llu hits/%llu misses",
+        "variants=%llu (prewarm=%llu, %.1f ms, max %.1f ms), fb_cache=%llu hits/%llu misses, "
+        "uds_skipped=%llu joined=%llu busy=%llu max=%.1f ms, draw_compile=%.1f ms max=%.1f ms",
         (unsigned long long)uf, (unsigned long long)uw, (double)un / 1e6,
         (unsigned long long)sc, (double)sn / 1e6, (double)sm / 1e6,
         (unsigned long long)vc, (unsigned long long)vp, (double)vn / 1e6, (double)vm / 1e6,
-        (unsigned long long)fh, (unsigned long long)fm);
+        (unsigned long long)fh, (unsigned long long)fm, (unsigned long long)skip,
+        (unsigned long long)join, (unsigned long long)busy, peak / 1e6, draw / 1e6, worst / 1e6);
+}
+
+static VkResult VKAPI_CALL CreateSemaphore(VkDevice dev, const VkSemaphoreCreateInfo* info,
+                                           const VkAllocationCallbacks* alloc, VkSemaphore* out) {
+    Device* d = device_of(dev);
+    VkResult r = d->CreateSemaphore(dev, info, alloc, out);
+    if (r != VK_SUCCESS || !d->coalesce_uds) return r;
+    const VkSemaphoreTypeCreateInfo* type = find_in_chain(info->pNext, VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO);
+    if (type && type->semaphoreType == VK_SEMAPHORE_TYPE_TIMELINE) {
+        pthread_mutex_lock(&d->uds_lock);
+        for (unsigned i = 0; i < 32; i++) if (!d->timelines[i]) {
+            d->timelines[i] = *out;
+            break;
+        }
+        pthread_mutex_unlock(&d->uds_lock);
+    }
+    return r;
+}
+
+static void VKAPI_CALL DestroySemaphore(VkDevice dev, VkSemaphore sem, const VkAllocationCallbacks* a) {
+    Device* d = device_of(dev);
+    if (d->coalesce_uds) {
+        pthread_mutex_lock(&d->uds_lock);
+        for (unsigned i = 0; i < 32; i++)
+            if (d->timelines[i] == sem) d->timelines[i] = VK_NULL_HANDLE;
+        for (unsigned i = 0; i < 8; i++)
+            if (d->submitted[i].progress == sem) d->submitted[i].progress = VK_NULL_HANDLE;
+        pthread_mutex_unlock(&d->uds_lock);
+    }
+    d->DestroySemaphore(dev, sem, a);
+}
+
+// Mark the queue unknown before releasing the lock, including while inside the
+// driver. A failed, legacy or untracked submission leaves it unknown until a later
+// all-commands marker on that queue covers it. Never hold uds_lock over a submit.
+static UdsQueue* before_submit(Device* d, VkQueue q, const VkSubmitInfo2* last) {
+    pthread_mutex_lock(&d->uds_lock);
+    flush_uds_locked(d);
+    unsigned i = 0;
+    while (i < 8 && d->submitted[i].queue && d->submitted[i].queue != q) i++;
+    UdsQueue* marker = i < 8 ? &d->submitted[i] : NULL;
+    if (marker) *marker = (UdsQueue){.queue = q};
+    else d->extra_queues = 1;
+    if (marker && last) {
+        for (uint32_t j = last->signalSemaphoreInfoCount; j; j--) {
+            const VkSemaphoreSubmitInfo* s = &last->pSignalSemaphoreInfos[j - 1];
+            if (!s->value || !(s->stageMask & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)) continue;
+            for (unsigned k = 0; k < 32; k++) if (d->timelines[k] == s->semaphore) {
+                *marker = (UdsQueue){q, s->semaphore, s->value, 1};
+                break;
+            }
+            if (marker->progress) break;
+        }
+    }
+    if (marker && !marker->submitting) marker = NULL;
+    pthread_mutex_unlock(&d->uds_lock);
+    return marker;
 }
 
 static inline void flush_uds(Device* d) {
@@ -902,7 +1163,7 @@ static int uds_entry_superseded(const PendingUds* e, uint32_t count, uint32_t id
 }
 
 static void flush_uds_if_view(Device* d, VkImageView v) {
-    if (!d->coalesce_uds || !atomic_load_explicit(&d->uds_pending, memory_order_acquire)) return;
+    if (!d->coalesce_uds) return;
     pthread_mutex_lock(&d->uds_lock);
     PendingUds* e = (PendingUds*)d->uds_entries;
     for (uint32_t i = d->uds_count; i > 0; i--) {
@@ -911,6 +1172,7 @@ static void flush_uds_if_view(Device* d, VkImageView v) {
             break;
         }
     }
+    forget_view(d, v);
     pthread_mutex_unlock(&d->uds_lock);
 }
 
@@ -943,7 +1205,12 @@ static int can_defer_uds_write(const VkWriteDescriptorSet* w) {
 static VkResult VKAPI_CALL QueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo* s,
                                        VkFence fence) {
     Device* d = map_get(&queues, H(q));
-    if (d) flush_uds(d);
+    if (d->coalesce_uds) {
+        uint32_t i = 0;
+        while (i < n && !s[i].commandBufferCount) i++;
+        if (i < n) before_submit(d, q, NULL);
+        else flush_uds(d);
+    }
     uint64_t t0 = (d && d->coalesce_uds) ? adapt_now_ns() : 0;
     VkResult r = d->QueueSubmit(q, n, s, fence);
     if (t0) {
@@ -964,24 +1231,33 @@ static void VKAPI_CALL DestroySampler(VkDevice dev, VkSampler s,
     d->DestroySampler(dev, s, a);
 }
 
+static void forget_pool(Device* d, VkDescriptorPool pool) {
+    if (!d->coalesce_uds) return;
+    pthread_mutex_lock(&d->uds_lock);
+    flush_uds_locked(d);
+    for (unsigned i = 0; i < 8; i++)
+        if (d->mirrors[i].pool == pool) forget_set(&d->mirrors[i]);
+    pthread_mutex_unlock(&d->uds_lock);
+}
+
 static void VKAPI_CALL DestroyDescriptorPool(VkDevice dev, VkDescriptorPool p,
                                              const VkAllocationCallbacks* a) {
     Device* d = device_of(dev);
-    flush_uds(d);
+    forget_pool(d, p);
     d->DestroyDescriptorPool(dev, p, a);
 }
 
 static VkResult VKAPI_CALL ResetDescriptorPool(VkDevice dev, VkDescriptorPool p,
                                                VkDescriptorPoolResetFlags f) {
     Device* d = device_of(dev);
-    flush_uds(d);
+    forget_pool(d, p);
     return d->ResetDescriptorPool(dev, p, f);
 }
 
 static VkResult VKAPI_CALL FreeDescriptorSets(VkDevice dev, VkDescriptorPool p, uint32_t n,
                                               const VkDescriptorSet* sets) {
     Device* d = device_of(dev);
-    flush_uds(d);
+    forget_pool(d, p);
     return d->FreeDescriptorSets(dev, p, n, sets);
 }
 
@@ -989,6 +1265,28 @@ static VkResult VKAPI_CALL SignalSemaphore(VkDevice dev, const VkSemaphoreSignal
     Device* d = device_of(dev);
     flush_uds(d);
     return d->SignalSemaphore ? d->SignalSemaphore(dev, info) : VK_ERROR_EXTENSION_NOT_PRESENT;
+}
+
+static void direct_writes(Device* d, uint32_t nw, const VkWriteDescriptorSet* w,
+                          uint32_t nc, const VkCopyDescriptorSet* c) {
+    int track = nc != 0;
+    if (d->coalesce_uds) {
+        for (uint32_t i = 0; i < nw && !track; ++i)
+            track = w[i].descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                    w[i].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        if (track) {
+            pthread_mutex_lock(&d->uds_lock);
+            for (uint32_t i = 0; i < nw; i++) mirror_direct(d, &w[i]);
+            for (uint32_t i = 0; i < nc; i++) {
+                UdsSet* dst = mirror_set(d, c[i].dstSet);
+                if (dst) forget_set(dst);
+            }
+            d->UpdateDescriptorSets(d->handle, nw, w, nc, c);
+            pthread_mutex_unlock(&d->uds_lock);
+            return;
+        }
+    }
+    d->UpdateDescriptorSets(d->handle, nw, w, nc, c);
 }
 
 static void VKAPI_CALL UpdateDescriptorSets(VkDevice dev, uint32_t nw,
@@ -999,16 +1297,14 @@ static void VKAPI_CALL UpdateDescriptorSets(VkDevice dev, uint32_t nw,
         int all_defer = (nc == 0 && nw > 0);
         uint32_t total = 0;
         for (uint32_t i = 0; i < nw && all_defer; i++) {
-            if (!can_defer_uds_write(&w[i])) all_defer = 0;
+            if (!can_defer_uds_write(&w[i]) || w[i].descriptorCount > UDS_BATCH - total) all_defer = 0;
             else total += w[i].descriptorCount;
         }
         if (all_defer && total > 0) {
             pthread_mutex_lock(&d->uds_lock);
-            if (d->uds_count + total > d->uds_cap) {
-                uint32_t ncap = d->uds_cap ? d->uds_cap * 2 : 512;
-                while (ncap < d->uds_count + total) ncap *= 2;
-                d->uds_entries = realloc(d->uds_entries, ncap * sizeof(PendingUds));
-                d->uds_cap = ncap;
+            if (!reserve_uds(d, d->uds_count + total)) {
+                pthread_mutex_unlock(&d->uds_lock);
+                goto direct;
             }
             PendingUds* dst = (PendingUds*)d->uds_entries;
             for (uint32_t i = 0; i < nw; i++) {
@@ -1040,10 +1336,11 @@ static void VKAPI_CALL UpdateDescriptorSets(VkDevice dev, uint32_t nw,
                 }
             }
             atomic_store_explicit(&d->uds_pending, 1, memory_order_release);
-            if (d->uds_count >= 4096) flush_uds_locked(d);
+            if (d->uds_count >= UDS_BATCH) flush_uds_locked(d);
             pthread_mutex_unlock(&d->uds_lock);
             return;
         }
+direct:
         if (nc > 0) {
             flush_uds(d);
         } else {
@@ -1061,7 +1358,7 @@ static void VKAPI_CALL UpdateDescriptorSets(VkDevice dev, uint32_t nw,
         if (use_mask) translated |= UINT64_C(1) << i;
     }
     if (!images_needed) {
-        d->UpdateDescriptorSets(dev, nw, w, nc, c);
+        direct_writes(d, nw, w, nc, c);
         return;
     }
     VkWriteDescriptorSet local_writes[16];
@@ -1082,7 +1379,7 @@ static void VKAPI_CALL UpdateDescriptorSets(VkDevice dev, uint32_t nw,
         for (uint32_t i = 0; i < nw; i++)
             if (needs_layout_copy(&w[i])) next = translate_descriptor_images(&ws[i], next);
     }
-    d->UpdateDescriptorSets(dev, nw, ws, nc, c);
+    direct_writes(d, nw, ws, nc, c);
     if (infos != local_images) free(infos);
     if (ws != local_writes) free(ws);
 }
@@ -1880,12 +2177,18 @@ static VkPipeline variant_compile(Pipe* p, const State* s, int prewarm) {
     if (m & D_DISCARD) key.discard = s->discard;
     if (m & D_BIAS) key.bias = s->bias;
     if (m & D_DEPTH_TEST) key.depth_test = s->depth_test;
-    if (m & D_DEPTH_WRITE) key.depth_write = s->depth_write;
-    if (m & D_DEPTH_COMPARE) key.depth_compare = s->depth_compare;
     if (m & D_STENCIL_TEST) key.stencil_test = s->stencil_test;
-    if (m & D_STENCIL_OP) memcpy(key.stencil, s->stencil, sizeof key.stencil);
-    if (m & D_VIEWPORTS) key.viewports = s->viewports;
-    if (m & D_SCISSORS) key.scissors = s->scissors;
+    // The encoder can leave different compares and ops behind when disabling
+    // a test. They cannot affect the draw until that test is enabled again.
+    const VkPipelineDepthStencilStateCreateInfo* fixed = p->info.pDepthStencilState;
+    if ((m & D_DEPTH_TEST) ? key.depth_test : (fixed && fixed->depthTestEnable)) {
+        if (m & D_DEPTH_WRITE) key.depth_write = s->depth_write;
+        if (m & D_DEPTH_COMPARE) key.depth_compare = s->depth_compare;
+    }
+    if ((m & D_STENCIL_OP) && ((m & D_STENCIL_TEST) ? key.stencil_test : (fixed && fixed->stencilTestEnable)))
+        memcpy(key.stencil, s->stencil, sizeof key.stencil);
+    if (m & D_VIEWPORTS) key.viewports = s->viewports ? s->viewports : 1;
+    if (m & D_SCISSORS) key.scissors = s->scissors ? s->scissors : 1;
     // Variants never change or leave the list until pipeline destruction.
     // Publish a fully initialized head so readers need no lock on a hit.
     Variant* head = atomic_load_explicit(&p->variants, memory_order_acquire);
@@ -1937,8 +2240,8 @@ static VkPipeline variant_compile(Pipe* p, const State* s, int prewarm) {
     }
     if (info.pViewportState) {
         vs = *info.pViewportState;
-        if (m & D_VIEWPORTS) vs.viewportCount = key.viewports ? key.viewports : 1;
-        if (m & D_SCISSORS) vs.scissorCount = key.scissors ? key.scissors : 1;
+        if (m & D_VIEWPORTS) vs.viewportCount = key.viewports;
+        if (m & D_SCISSORS) vs.scissorCount = key.scissors;
         info.pViewportState = &vs;
     }
     VkPipeline out = VK_NULL_HANDLE;
@@ -1955,6 +2258,10 @@ static VkPipeline variant_compile(Pipe* p, const State* s, int prewarm) {
             atomic_fetch_add_explicit(&dev->stat_prewarms, 1, memory_order_relaxed);
         atomic_fetch_add_explicit(&dev->stat_variant_ns, dt, memory_order_relaxed);
         atomic_max_u64(&dev->stat_variant_max_ns, dt);
+        if (!prewarm) {
+            atomic_fetch_add_explicit(&dev->stat_draw_compile_ns, dt, memory_order_relaxed);
+            atomic_max_u64(&dev->stat_draw_compile_max_ns, dt);
+        }
     }
     if (r != VK_SUCCESS) {
         if (!prewarm) say("a pipeline for the state set: vkCreateGraphicsPipelines %d", r);
@@ -2033,8 +2340,8 @@ static VkResult VKAPI_CALL GetPipelineCacheData(VkDevice dev, VkPipelineCache ca
     if (d->pipe_cache && d->MergePipelineCaches && cache && cache != d->pipe_cache &&
         atomic_load_explicit(&d->pipe_cache_dirty, memory_order_acquire)) {
         if (d->pipe_cache_lock_init) pthread_rwlock_wrlock(&d->pipe_cache_rwlock);
-        if (atomic_load_explicit(&d->pipe_cache_dirty, memory_order_relaxed)) {
-            d->MergePipelineCaches(dev, cache, 1, &d->pipe_cache);
+        if (atomic_load_explicit(&d->pipe_cache_dirty, memory_order_relaxed) &&
+            d->MergePipelineCaches(dev, cache, 1, &d->pipe_cache) == VK_SUCCESS) {
             atomic_store_explicit(&d->pipe_cache_dirty, 0, memory_order_release);
         }
         if (d->pipe_cache_lock_init) pthread_rwlock_unlock(&d->pipe_cache_rwlock);
@@ -2131,7 +2438,12 @@ static VkResult VKAPI_CALL CreateGraphicsPipelines(VkDevice dev, VkPipelineCache
         map_put(&pipes, H(p), p);
         if (d->physical && d->physical->coalesce_uds && d->CreateGraphicsPipelines) {
             State def;
-            if (build_default_state(&p->info, synth_ds, &def)) (void)variant_compile(p, &def, 1);
+            if (build_default_state(&p->info, synth_ds, &def)) {
+                // Metal's encoder starts clockwise. Vulkan's zeroed create
+                // info leaves this dynamic field counterclockwise.
+                if (dyn & D_FRONT) def.front = VK_FRONT_FACE_CLOCKWISE;
+                (void)variant_compile(p, &def, 1);
+            }
         }
     }
     return result;
@@ -4268,6 +4580,7 @@ static const Entry device_entries[] = {
     E(CmdPipelineBarrier2), {"vkCmdPipelineBarrier2KHR", (PFN_vkVoidFunction)CmdPipelineBarrier2},
     E(CmdWriteTimestamp2), {"vkCmdWriteTimestamp2KHR", (PFN_vkVoidFunction)CmdWriteTimestamp2},
     E(QueueSubmit), E(QueueSubmit2), {"vkQueueSubmit2KHR", (PFN_vkVoidFunction)QueueSubmit2},
+    E(AllocateDescriptorSets), E(CreateSemaphore), E(DestroySemaphore),
     E(DestroySampler), E(DestroyDescriptorPool), E(ResetDescriptorPool), E(FreeDescriptorSets),
     E(SignalSemaphore), {"vkSignalSemaphoreKHR", (PFN_vkVoidFunction)SignalSemaphore},
     E(CmdCopyImage), E(CmdBlitImage), E(CmdCopyBufferToImage), E(CmdCopyImageToBuffer),
