@@ -672,6 +672,8 @@ static void bindless_images(void) {
     assert(QueueSubmit2(other, 1, &present, VK_NULL_HANDLE) == VK_SUCCESS);
     assert(QueueSubmit2(q, 1, &present, VK_NULL_HANDLE) == VK_SUCCESS);
     assert(d.uds_count == 1 && d.stat_no_shader == 2 && !d.submitted[1].queue);
+    assert(ResetDescriptorPool(d.handle, (VkDescriptorPool)(uintptr_t)0x9900, 0) == VK_SUCCESS);
+    assert(d.uds_count == 1 && d.stat_pool_bypass == 1);
     assert(array_progress(&d) == UDS_IN_FLIGHT);
     flush_uds(&d);
     sparse_images(&d, set, 23, 4, 200, 23, 23);
@@ -731,9 +733,14 @@ static void bindless_images(void) {
     flush_uds(&d);
     assert(image_writes == 1);  // Same numeric handle, new view.
     sparse_images(&d, set, 2, 4, 700, 1, 5);
-    sparse_images(&d, set, 2, UDS_GAP + 2, 800, 2, 2);
+    sparse_images(&d, set, 2, UDS_GAP + 2, 800, 1, UDS_GAP + 3);
+    sparse_images(&d, set, 6, UDS_WIDE_GAP + 1, 810, 2, 6 + UDS_WIDE);
+    assert(d.stat_wide_join == 5 && d.stat_wide_slots == UDS_WIDE + UDS_GAP + 1);
+    completed = 1;
+    sparse_images(&d, set, 6, UDS_WIDE_GAP + 1, 820, 6, 6);
+    completed = 2;
     sparse_images(&d, set, 2, 65535, 900, 2, 2);
-    sparse_images(&d, set, 11, UDS_GAP + 1, 1000, 3, 11 + UDS_PADDING);
+    sparse_images(&d, set, 11, UDS_GAP + 1, 1000, 1, 11 + 10 * UDS_GAP);
 
     // Compare with sequential updates, including overlapping writes, hash
     // collisions, repeated fallback views and a mixture of layouts.
@@ -771,6 +778,9 @@ static void bindless_images(void) {
     UpdateDescriptorSets(d.handle, 0, NULL, 1, &copy);
     assert(!mirror_set(&d, set));
     sparse_images(&d, set, 2, 4, 1100, 2, 2);
+    UpdateDescriptorSets(d.handle, 1, mixed, 0, NULL);
+    assert(ResetDescriptorPool(d.handle, (VkDescriptorPool)(uintptr_t)0x9900, 0) == VK_SUCCESS);
+    assert(!d.uds_count && d.stat_pool_bypass == 1);
     assert(ResetDescriptorPool(d.handle, ai.descriptorPool, 0) == VK_SUCCESS);
     assert(AllocateDescriptorSets(d.handle, &ai, &set) == VK_SUCCESS);
     UpdateDescriptorSets(d.handle, 1, &init, 0, NULL);
@@ -813,9 +823,11 @@ static void bindless_images(void) {
     DestroyDescriptorSetLayout(d.handle, layout, NULL);
     sparse_images(&d, set, 2, 4, 2900, 2, 2);
     assert(made_templates == 3 && destroyed_templates == 3);
+    UpdateDescriptorSets(d.handle, 1, mixed, 0, NULL);
+    assert(d.uds_count == 1);
     puts("Vulkan adapter: sparse templates, timing selection, layout retirement and fallback passed");
     assert(ResetDescriptorPool(d.handle, ai.descriptorPool, 0) == VK_SUCCESS);
-    assert(!mirror_set(&d, set));
+    assert(!mirror_set(&d, set) && !d.uds_count);
     DestroySemaphore(d.handle, sig.semaphore, NULL);
     map_take(&queues, H(other));
     map_take(&queues, H(q));

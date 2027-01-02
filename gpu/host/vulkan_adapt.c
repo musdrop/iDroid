@@ -398,7 +398,7 @@ typedef struct Device {
     VkDescriptorImageInfo* uds_infos;
     VkWriteDescriptorSet* uds_writes;
     UdsSet mirrors[8];
-    UdsTrial trials[3];
+    UdsTrial trials[4];
     int templates_off;
     UdsQueue submitted[8];
     VkSemaphore timelines[32];
@@ -409,6 +409,7 @@ typedef struct Device {
     _Atomic uint64_t stat_no_shader, stat_uds_unknown, stat_uds_retries, stat_uds_recovered;
     _Atomic uint64_t stat_uds_extra_checks, stat_uds_late_recovered;
     _Atomic uint64_t stat_template_calls, stat_template_writes, stat_template_ns;
+    _Atomic uint64_t stat_pool_bypass, stat_wide_join, stat_wide_slots;
     _Atomic uint64_t stat_draw_compile_ns, stat_draw_compile_max_ns;
     _Atomic uint64_t stat_color_pipes, stat_variant_wait_max_ns, stat_driver_max_ns;
     _Atomic unsigned slow_compiles[2];
@@ -967,7 +968,9 @@ static UdsProgress array_progress(Device* d) {
     return state;
 }
 
-enum { UDS_BATCH = 4096, UDS_PADDING = 4096, UDS_GAP = 512 };
+// Keep a separate allowance for distant ranges. A large early gap must not
+// consume the space used to join the many small updates that follow it.
+enum { UDS_BATCH = 4096, UDS_PADDING = 4096, UDS_GAP = 512, UDS_WIDE = 8192, UDS_WIDE_GAP = 2048 };
 
 // Reserve enough to flush before deferring any writes. If growth fails the
 // previous batch is still flushable and the new update can go straight through.
@@ -981,7 +984,7 @@ static int reserve_uds(Device* d, uint32_t n) {
     VkWriteDescriptorSet* writes = realloc(d->uds_writes, cap * sizeof *writes);
     if (!writes) return 0;
     d->uds_writes = writes;
-    VkDescriptorImageInfo* infos = realloc(d->uds_infos, (cap + UDS_PADDING) * sizeof *infos);
+    VkDescriptorImageInfo* infos = realloc(d->uds_infos, (cap + UDS_PADDING + UDS_WIDE) * sizeof *infos);
     if (!infos) return 0;
     d->uds_infos = infos;
     d->uds_cap = cap;
@@ -1005,7 +1008,7 @@ static void record_uds_trial(UdsTrial* t, unsigned bucket, uint32_t nw, uint64_t
         uint64_t plain = t->ns[0][UDS_SAMPLES / 2], packed = t->ns[1][UDS_SAMPLES / 2];
         t->use_template = packed < plain - plain / 6;
         say("descriptor trial ranges=%s plain_ns=%llu template_ns=%llu chosen=%s",
-            bucket == 0 ? "2" : bucket == 1 ? "3-7" : "8-128",
+            bucket == 0 ? "2" : bucket == 1 ? "3-7" : bucket == 2 ? "8-128" : "1",
             (unsigned long long)plain, (unsigned long long)packed, t->use_template ? "template" : "plain");
     }
 }
@@ -1038,11 +1041,11 @@ static int template_uds(Device* d, VkDescriptorSetLayout layout, uint32_t n, con
 
 static void send_uds(Device* d, uint32_t nw, VkWriteDescriptorSet* writes) {
     uint64_t t0 = adapt_now_ns();
-    unsigned bucket = nw == 2 ? 0 : nw < 8 ? 1 : 2;
+    unsigned bucket = nw == 1 ? 3 : nw == 2 ? 0 : nw < 8 ? 1 : 2;
     UdsTrial* t = &d->trials[bucket];
     int sample = t->samples < 2 * UDS_SAMPLES;
     int packed = 0, eligible = 0;
-    if (nw >= 2 && nw <= UDS_TEMPLATE_MAX && !d->templates_off && (sample || t->use_template) &&
+    if (nw && nw <= UDS_TEMPLATE_MAX && !d->templates_off && (sample || t->use_template) &&
         d->CreateDescriptorUpdateTemplate && d->UpdateDescriptorSetWithTemplate && d->DestroyDescriptorUpdateTemplate &&
         writes[0].dstSet == writes[nw - 1].dstSet) {
         UdsSet* s = mirror_set(d, writes[0].dstSet);
@@ -1085,6 +1088,7 @@ static uint32_t coalesce_pending_uds(Device* d, PendingUds* e, uint32_t n, VkDes
         }
     }
     uint32_t nw = 0, used = 0, skipped = 0, joined = 0, unchanged = 0;
+    uint32_t wide = 0, wide_slots = 0;
     int checked = 0;
     unsigned prefixes = 0;
     UdsProgress progress = UDS_UNKNOWN;
@@ -1104,7 +1108,10 @@ static uint32_t coalesce_pending_uds(Device* d, PendingUds* e, uint32_t n, VkDes
                 unchanged++;
                 continue;
             }
-            if (gap && gap <= UDS_GAP && gap <= room - used - (u - i)) {
+            uint32_t free_slots = room - used - (u - i);
+            int distant = gap > UDS_GAP;
+            if (gap && gap <= free_slots && (!distant ||
+                (gap <= UDS_WIDE_GAP && gap <= UDS_WIDE - wide_slots && free_slots - gap >= UDS_PADDING))) {
                 // Unchanged slots explicitly written in this batch are safe even
                 // when busy. Keeping them can preserve a contiguous write.
                 int requested = gap == unchanged;
@@ -1117,7 +1124,7 @@ static uint32_t coalesce_pending_uds(Device* d, PendingUds* e, uint32_t n, VkDes
                 // A single exact write (~0.48 ms on the 910) often ends too
                 // early to see completion. Bound the split to 1 + 3 + 6 writes
                 // on a sparse run, then send the rest together even if busy.
-                if (!requested && progress == UDS_IN_FLIGHT &&
+                if (!requested && !distant && progress == UDS_IN_FLIGHT &&
                     ((!prefixes && u - i >= 3) || (prefixes == 1 && nw >= 3 && u - i >= 5) ||
                      (prefixes == 2 && nw >= 6 && u - i >= 8))) {
                     send_uds(d, nw, writes);
@@ -1134,6 +1141,10 @@ static uint32_t coalesce_pending_uds(Device* d, PendingUds* e, uint32_t n, VkDes
                         infos[used + j] = (VkDescriptorImageInfo){VK_NULL_HANDLE, v.view, v.layout};
                     }
                     if (j == gap) {
+                        if (distant) {
+                            wide++;
+                            wide_slots += gap;
+                        }
                         used += gap;
                         prev->descriptorCount += gap;
                         skipped -= unchanged;
@@ -1152,6 +1163,10 @@ static uint32_t coalesce_pending_uds(Device* d, PendingUds* e, uint32_t n, VkDes
     }
     atomic_fetch_add_explicit(&d->stat_uds_skipped, skipped, memory_order_relaxed);
     atomic_fetch_add_explicit(&d->stat_uds_joined, joined, memory_order_relaxed);
+    if (wide) {
+        atomic_fetch_add_explicit(&d->stat_wide_join, wide, memory_order_relaxed);
+        atomic_fetch_add_explicit(&d->stat_wide_slots, wide_slots, memory_order_relaxed);
+    }
     if (progress == UDS_IN_FLIGHT) atomic_fetch_add_explicit(&d->stat_uds_busy, 1, memory_order_relaxed);
     if (checked && progress == UDS_UNKNOWN)
         atomic_fetch_add_explicit(&d->stat_uds_unknown, 1, memory_order_relaxed);
@@ -1165,7 +1180,7 @@ static uint32_t coalesce_pending_uds(Device* d, PendingUds* e, uint32_t n, VkDes
 static void flush_uds_locked(Device* d) {
     uint32_t n = d->uds_count;
     if (!n) return;
-    uint32_t nw = coalesce_pending_uds(d, d->uds_entries, n, d->uds_infos, n + UDS_PADDING,
+    uint32_t nw = coalesce_pending_uds(d, d->uds_entries, n, d->uds_infos, n + UDS_PADDING + UDS_WIDE,
                                        d->uds_writes);
     d->uds_count = 0;
     d->uds_nsets = 0;
@@ -1212,12 +1227,16 @@ static void maybe_log_stats(Device* d, uint64_t now) {
     uint64_t tc = atomic_exchange_explicit(&d->stat_template_calls, 0, memory_order_relaxed);
     uint64_t tw = atomic_exchange_explicit(&d->stat_template_writes, 0, memory_order_relaxed);
     uint64_t tn = atomic_exchange_explicit(&d->stat_template_ns, 0, memory_order_relaxed);
+    uint64_t pools = atomic_exchange_explicit(&d->stat_pool_bypass, 0, memory_order_relaxed);
+    uint64_t wide = atomic_exchange_explicit(&d->stat_wide_join, 0, memory_order_relaxed);
+    uint64_t slots = atomic_exchange_explicit(&d->stat_wide_slots, 0, memory_order_relaxed);
     for (unsigned i = 0; i < 2; ++i) atomic_store_explicit(&d->slow_compiles[i], 0, memory_order_relaxed);
     say("60s stats: uds=%llu flushes/%llu writes (%.1f ms), submit=%llu (%.1f ms, max %.1f ms), "
         "variants=%llu (prewarm=%llu, %.1f ms, max %.1f ms), fb_cache=%llu hits/%llu misses, "
         "uds_skipped=%llu joined=%llu busy=%llu max=%.1f ms, draw_compile=%.1f ms max=%.1f ms, "
         "no_shader=%llu unknown=%llu retry=%llu recovered=%llu extra_checks=%llu late_recovered=%llu "
-        "color_pipes=%llu variant_wait_max=%.1fms driver_compile_max=%.1fms templates=%llu/%llu/%.1fms",
+        "color_pipes=%llu variant_wait_max=%.1fms driver_compile_max=%.1fms templates=%llu/%llu/%.1fms "
+        "pool_bypass=%llu wide_join=%llu wide_slots=%llu",
         (unsigned long long)uf, (unsigned long long)uw, (double)un / 1e6,
         (unsigned long long)sc, (double)sn / 1e6, (double)sm / 1e6,
         (unsigned long long)vc, (unsigned long long)vp, (double)vn / 1e6, (double)vm / 1e6,
@@ -1226,7 +1245,8 @@ static void maybe_log_stats(Device* d, uint64_t now) {
         (unsigned long long)bypass, (unsigned long long)unknown, (unsigned long long)retries,
         (unsigned long long)recovered, (unsigned long long)extra, (unsigned long long)late,
         (unsigned long long)colors, wait / 1e6, driver / 1e6,
-        (unsigned long long)tc, (unsigned long long)tw, tn / 1e6);
+        (unsigned long long)tc, (unsigned long long)tw, tn / 1e6,
+        (unsigned long long)pools, (unsigned long long)wide, (unsigned long long)slots);
 }
 
 static VkResult VKAPI_CALL CreateSemaphore(VkDevice dev, const VkSemaphoreCreateInfo* info,
@@ -1402,7 +1422,18 @@ static void VKAPI_CALL DestroySampler(VkDevice dev, VkSampler s,
 static void forget_pool(Device* d, VkDescriptorPool pool) {
     if (!d->coalesce_uds) return;
     pthread_mutex_lock(&d->uds_lock);
-    flush_uds_locked(d);
+    // Short-lived input attachment pools can retire while the device-wide
+    // texture table is being built. Only skip the flush with complete proof
+    // that every pending set belongs to another pool.
+    if (d->uds_count) {
+        int unrelated = d->uds_nsets && d->uds_nsets <= 8;
+        for (uint32_t i = 0; unrelated && i < d->uds_nsets; ++i) {
+            UdsSet* s = mirror_set(d, d->uds_sets[i]);
+            unrelated = s && s->pool && s->pool != pool;
+        }
+        if (!unrelated) flush_uds_locked(d);
+        else atomic_fetch_add_explicit(&d->stat_pool_bypass, 1, memory_order_relaxed);
+    }
     for (unsigned i = 0; i < 8; i++)
         if (d->mirrors[i].pool == pool) forget_set(&d->mirrors[i]);
     pthread_mutex_unlock(&d->uds_lock);
