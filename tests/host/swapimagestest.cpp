@@ -512,6 +512,25 @@ int main() {
     check(images.waiting() == 0, "refusing B leaves queue clean");
   }
 
+  {
+    GlassIntervals g;
+    g.observe(1000000);
+    g.observe(26000000);
+    g.observe(76000000);
+    check(g.intervals == 2 && g.over25 == 1 && !g.over50, "panel gap thresholds are strict");
+    g.reset(false);
+    g.observe(127000000);
+    check(g.intervals == 1 && g.over25 == 1 && g.over50 == 1 && g.longest_ns == 51000000,
+          "a panel gap spans the reporting boundary once");
+    g.observe(0);
+    g.observe(400000000);
+    g.observe(300000000);
+    g.observe(500000000);
+    check(g.intervals == 1 && g.missing == 2, "missing or reversed fences break the series");
+    g.reset(true);
+    g.observe(900000000);
+    check(!g.intervals && !g.longest_ns && !g.missing, "resume excludes time off screen");
+  }
   printf("%s\n", failures ? "FAILED" : "done");
   return failures ? 1 : 0;
 }

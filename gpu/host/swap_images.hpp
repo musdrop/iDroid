@@ -210,6 +210,31 @@ class SwapImages {
   uint32_t forgotten_ = 0;        // those kept no longer that may have one to come, less the images since
 };
 
+// Observe the panel's presentation fences, independently of the rate of sending
+// frames. No timestamp means no interval across it. A long gap can also be idle.
+struct GlassIntervals {
+  uint64_t last_ns = 0, longest_ns = 0;
+  uint32_t intervals = 0, over25 = 0, over50 = 0, missing = 0;
+
+  void observe(uint64_t ns) {
+    if (!ns || ns <= last_ns) {
+      ++missing;
+      last_ns = 0;
+      return;
+    }
+    if (last_ns) {
+      const uint64_t gap = ns - last_ns;
+      ++intervals;
+      over25 += gap > 25000000;
+      over50 += gap > 50000000;
+      if (gap > longest_ns) longest_ns = gap;
+    }
+    last_ns = ns;
+  }
+
+  void reset(bool resume) { *this = GlassIntervals{resume ? 0 : last_ns}; }
+};
+
 // The frames sent to an app that says when each is on the glass, with their swaps: a swap is
 // told of as its frame is, so the swaps are told of in the frames' order. One whose image is
 // not its present's for certain waits its turn here like any other, and is then told of with

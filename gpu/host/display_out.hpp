@@ -315,6 +315,7 @@ class DisplayOut {
 
   void reset_counts_locked(double since) {
     since_ = since;
+    glass_intervals_.reset(since == 0);
     frames_ = presented_ = released_ = dropped_ = waited_ = 0;
   }
 
@@ -566,9 +567,11 @@ class DisplayOut {
     const double t = now();
     if (!since_) since_ = t;
     if (t - since_ >= 1.0) {
+      const auto& g = glass_intervals_;
       say_("the display: %u frames to the app in %.2f s (%u presents asked, %u released, %u dropped, %u waits "
-           "for release, %zu held)",
-           frames_, t - since_, presented_, released_, dropped_, waited_, held_.size() + held_ahb_.size());
+           "for release, %zu held) glass_intervals=%u over25=%u over50=%u max=%.1fms untimed=%u",
+           frames_, t - since_, presented_, released_, dropped_, waited_, held_.size() + held_ahb_.size(),
+           g.intervals, g.over25, g.over50, g.longest_ns / 1e6, g.missing);
       reset_counts_locked(t);
     }
   }
@@ -866,6 +869,8 @@ class DisplayOut {
             ready_age_ = p.d;
             budget_ = static_cast<uint64_t>(p.c) << 32 | p.b;
           } else if (p.magic == kDisplayOnGlass) {
+            const uint64_t fence_ns = static_cast<uint64_t>(p.c) << 32 | p.b;
+            if (showing_) glass_intervals_.observe(fence_ns);
             const uint64_t budget = p.a == budget_seq_ ? budget_ : 0;
             const uint64_t ready_age = p.a == budget_seq_ ? ready_age_ : 0;
             ready_age_ = 0;
@@ -874,7 +879,7 @@ class DisplayOut {
             bool timed = false;
             uint64_t sent = 0;
             if (const uint32_t swap = frame_swaps_.on_glass(p.a, &timed, &sent)) {
-              const uint64_t glass = timed ? (static_cast<uint64_t>(p.c) << 32 | p.b) : 0;
+              const uint64_t glass = timed ? fence_ns : 0;
               const uint64_t age = sent && glass > sent && glass - sent <= UINT32_MAX ? glass - sent : 0;
               const uint64_t transit = ready_age && ready_age < age ? age - ready_age : 0;
               if (timed) shown_locked({swap, glass, p.d, budget, (age << 32) | transit});
@@ -1026,6 +1031,7 @@ class DisplayOut {
   std::deque<Shown> shown_;
   std::condition_variable shown_changed_;
   double since_ = 0;
+  GlassIntervals glass_intervals_;
   Route last_route_ = Route::kNone;  // under lock_
   uint32_t frames_ = 0, presented_ = 0, released_ = 0, dropped_ = 0, waited_ = 0, failures_ = 0;
   int panvk_polling_ = 0;
