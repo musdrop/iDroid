@@ -24,12 +24,29 @@ class FramePace {
   // Retain the target as it was at issue. Feedback can arrive several swaps
   // later, after a phase change, or after a different queue depth was chosen.
   uint64_t not_before(uint32_t swap, uint64_t asked, uint64_t given, uint64_t lead, uint64_t period,
-                      bool fast_recovery = false) {
+                      bool desktop = false) {
     if (!period || !asked || !lead) return 0;
     if (period != period_ || given < given_ || given - given_ >= 120 * period) {
       *this = {};
       period_ = period;
-    } else if (given - given_ >= 4 * period) {
+    }
+    // WindowServer can request just 30-60 pictures/s on a 90-120 Hz panel.
+    // Repeatedly missing its original deadline then says little about the
+    // benefit of queueing extra pictures. Detect skipped *requested* beats,
+    // independent of delivery jitter, dropped feedback or the chosen depth.
+    const bool gap = given - given_ >= 4 * period;
+    if (desktop && asked_ && asked > asked_ && asked - asked_ < 8 * period && !gap) {
+      gaps_ = ((gaps_ << 1) | unsigned(asked - asked_ >= period + period / 2)) & 63u;
+      const bool sparse = gaps_ && (sparse_ || __builtin_popcount(gaps_) >= 3);
+      if (sparse != sparse_) clear_votes();
+      sparse_ = sparse;
+    } else {
+      if (sparse_) clear_votes();
+      gaps_ = 0;
+      sparse_ = false;
+    }
+    asked_ = asked;
+    if (gap) {
       // A gap is a cheap opportunity to step down, but only if several
       // preceding frames had room and the earlier target clears the previous
       // swap's target. Idling alone says nothing about load.
@@ -39,7 +56,7 @@ class FramePace {
       clear_votes();
       for (auto& f : pending_) f = {};
       last_seq_ = issued_;
-    } else if (later_ && (spare_ >= 16 || (fast_recovery && period <= 12000000 && measured_spare_ >= 6))) {
+    } else if (later_ && (sparse_ || spare_ >= 16 || (desktop && period <= 12000000 && measured_spare_ >= 6))) {
       // Only step down when the earlier target clears the previous swap's
       // target by at least 3/4 refresh (e.g. a skipped beat). Sending two
       // consecutive transactions with the same desiredPresentTime stalls
@@ -51,7 +68,7 @@ class FramePace {
       }
     }
     given_ = given;
-    pending_[swap % kSlots] = {swap, later_, ++issued_, asked, given, lead, 0};
+    pending_[swap % kSlots] = {swap, later_, ++issued_, asked, given, lead, 0, sparse_};
     const uint64_t target = asked + later_ * period;
     last_target_ = target;
     return target > period / 4 ? target - period / 4 : 0;
@@ -95,7 +112,7 @@ class FramePace {
     } else if (++missing_ >= kWindow) {
       budget_ = next_ = count_ = 0;
     }
-    if (f.kept != later_) return;  // in flight before the last step
+    if (f.kept != later_ || sparse_ || f.sparse) return;  // still learn transit at low cadence
 
     const int64_t period = period_;
     const int64_t target = f.asked + later_ * period_;
@@ -170,6 +187,7 @@ class FramePace {
   }
 
   uint32_t later() const { return later_; }
+  bool sparse() const { return sparse_; }
   uint64_t budget_ns() const { return budget_; }
   uint64_t gpu_lead_ns() const { return gpu_lead_; }
 
@@ -182,6 +200,7 @@ class FramePace {
   struct Pending {
     uint32_t swap, kept;
     uint64_t seq, asked, given, lead, reply;
+    bool sparse;
   };
   static constexpr unsigned kSlots = 32, kWindow = 32, kVotes = 6;
   Pending pending_[kSlots]{};
@@ -189,6 +208,9 @@ class FramePace {
   uint64_t gpu_miss_needs_[kVotes]{};
   uint64_t period_ = 0, given_ = 0, last_ = 0, last_target_ = 0, budget_ = 0, gpu_lead_ = 0;
   uint64_t issued_ = 0, last_seq_ = 0;
+  uint64_t asked_ = 0;
+  unsigned gaps_ = 0;
+  bool sparse_ = false;
   unsigned next_ = 0, count_ = 0, missing_ = 0, vote_slot_ = 0;
   uint32_t later_ = 0, votes_ = 0, spare_ = 0, measured_spare_ = 0;
 };

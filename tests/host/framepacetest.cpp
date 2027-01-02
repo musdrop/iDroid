@@ -146,6 +146,27 @@ int main() {
     check(!s.pace.later() && !s.pace.budget_ns(), "a long idle expires the estimate and tier");
   }
   for (uint64_t p : {k60, uint64_t(1000000000 / 90), k120}) {
+    for (bool desktop : {false, true}) {
+      Stream s(p);
+      s.desktop = desktop;
+      for (int i = 0; i < 12; ++i) s.frame(p / 4, p / 8, 1);
+      check(s.pace.later() == FramePace::most(p), "full-rate desktop retains late protection");
+      for (int i = 0; i < 20; ++i) {
+        if (!(i % 2)) s.beat += p;
+        const unsigned depth = s.pace.later();
+        s.frame(p / 4, p / 8, 1);
+        if (i % 2 || i < 4) check(s.pace.later() == depth, "only reclaim on a free requested beat");
+      }
+      check(s.pace.sparse() == desktop && s.pace.later() == (desktop ? 0u : FramePace::most(p)),
+            "underfilled desktop avoids extra depth even with consistently late delivery");
+      check(s.pace.budget_ns() == p / 8, "low cadence still measures transit");
+      for (int i = 0; i < 10; ++i) s.frame(p / 4, p / 8, 1);
+      check(!s.pace.sparse() && s.pace.later(), "six full beats rearm ordinary pacing");
+      for (int i = 0; i < 5; ++i) { s.beat += p; s.issue(); }
+      s.beat += 4 * p;
+      s.issue();
+      check(!s.pace.sparse(), "idle does not count toward a sparse animation");
+    }
     for (bool measured : {false, true}) {
       Stream s(p);
       s.desktop = true;

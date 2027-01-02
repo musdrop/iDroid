@@ -3553,6 +3553,7 @@ void* show_swaps(void*) {
   uint64_t last_present_ms = 0;
   const bool desktop = threads::g_nice_compositor != nullptr;
   unsigned frames = 0, timed = 0, held = 0, recovered = 0;
+  unsigned sparse = 0, extra_beats = 0, queued_late = 0, present_late = 0;
   uint64_t queue_max = 0, present_max = 0;
   auto mark_done = [&](uint64_t seq) {
     if (!seq) return;
@@ -3640,12 +3641,14 @@ void* show_swaps(void*) {
     // A time far from the swap's own is no refresh its compositor drew it for.
     if (asked_ns + 2 * period_ns < swap.queued_ns || asked_ns > swap.queued_ns + 8 * period_ns + lead_ns) asked_ns = 0;
     uint32_t kept = 0;
+    bool low_cadence = false;
     if (asked_ns) {
       std::lock_guard<std::mutex> hold(g_frame_info.lock);
       auto& pace = g_frame_info.pace;
       const uint32_t previous = pace.later();
       not_before_ns = pace.not_before(swap.id, asked_ns, swap.queued_ns, lead_ns, period_ns, desktop);
       kept = pace.later();
+      low_cadence = pace.sparse();
       if (desktop && kept < previous) ++recovered;
     }
     if (composed) {
@@ -3668,13 +3671,21 @@ void* show_swaps(void*) {
     last_present_ms = frames_now_ms();
     if (desktop && !hidden && !composed && swap.queued_ns && taken_ns >= swap.queued_ns) {
       queue_max = std::max(queue_max, taken_ns - swap.queued_ns);
-      present_max = std::max(present_max, frames_now_ns() - taken_ns);
+      const uint64_t duration = frames_now_ns() - taken_ns;
+      present_max = std::max(present_max, duration);
+      queued_late += period_ns && taken_ns - swap.queued_ns > period_ns;
+      present_late += period_ns && duration > period_ns;
+      sparse += low_cadence;
+      extra_beats += kept;
       timed += asked_ns != 0;
       held += kept != 0;
       if (++frames == 512) {
-        logf("ikernel: desktop swaps=512 timed=%u held=%u depth_drops=%u queue_max_us=%llu present_max_us=%llu",
-             timed, held, recovered, (unsigned long long)(queue_max / 1000), (unsigned long long)(present_max / 1000));
+        logf("ikernel: desktop swaps=512 timed=%u held=%u depth_drops=%u queue_max_us=%llu present_max_us=%llu "
+             "period_us=%llu sparse=%u extra_beats=%u queue_over=%u present_over=%u",
+             timed, held, recovered, (unsigned long long)(queue_max / 1000), (unsigned long long)(present_max / 1000),
+             (unsigned long long)(period_ns / 1000), sparse, extra_beats, queued_late, present_late);
         frames = timed = held = recovered = 0;
+        sparse = extra_beats = queued_late = present_late = 0;
         queue_max = present_max = 0;
       }
     }
