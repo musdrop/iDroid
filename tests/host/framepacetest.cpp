@@ -167,6 +167,19 @@ int main() {
       s.issue();
       check(!s.pace.sparse(), "idle does not count toward a sparse animation");
     }
+    {
+      Stream s(p);
+      s.desktop = true;
+      for (int i = 0; i < 80; ++i) {
+        s.beat += p;
+        s.frame(i % 5 ? p / 8 : p, p / 16, 1);
+        check(!s.pace.sparse(), "jittery low-rate delivery retains ordinary protection");
+      }
+      for (int i = 0; i < 50; ++i) { s.beat += p; s.frame(p / 4, p / 8, 1); }
+      check(s.pace.sparse() && !s.pace.later(), "steady delivery after jitter can drain the queue");
+      for (int i = 0; i < 8; ++i) { s.beat += p; s.issue(); }
+      check(!s.pace.sparse(), "missing feedback cannot keep low-depth mode active");
+    }
     for (bool measured : {false, true}) {
       Stream s(p);
       s.desktop = true;

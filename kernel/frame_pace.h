@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 
 namespace idroid {
 
@@ -34,10 +35,12 @@ class FramePace {
     // Repeatedly missing its original deadline then says little about the
     // benefit of queueing extra pictures. Detect skipped *requested* beats,
     // independent of delivery jitter, dropped feedback or the chosen depth.
-    const bool gap = given - given_ >= 4 * period;
+    const bool gap = given_ && given - given_ >= 4 * period;
+    desktop_ = desktop;
     if (desktop && asked_ && asked > asked_ && asked - asked_ < 8 * period && !gap) {
       gaps_ = ((gaps_ << 1) | unsigned(asked - asked_ >= period + period / 2)) & 63u;
-      const bool sparse = gaps_ && (sparse_ || __builtin_popcount(gaps_) >= 3);
+      const bool sparse = gaps_ && on_time_ && steady_ >= int(kVotes) && issued_ - last_seq_ < kVotes &&
+                          (sparse_ || __builtin_popcount(gaps_) >= 3);
       if (sparse != sparse_) clear_votes();
       sparse_ = sparse;
     } else {
@@ -47,6 +50,8 @@ class FramePace {
     }
     asked_ = asked;
     if (gap) {
+      steady_ = 0;
+      have_ready_ = false;
       // A gap is a cheap opportunity to step down, but only if several
       // preceding frames had room and the earlier target clears the previous
       // swap's target. Idling alone says nothing about load.
@@ -98,6 +103,24 @@ class FramePace {
     const bool sent = age && age <= glass - f.given;
     const uint64_t max_transit = std::max(2 * period_, kWayNs);
     const bool sample = sent && transit && transit < age && transit <= max_transit;
+    if (desktop_) {
+      // A sparse stream can still need a buffer to absorb a variable copy or
+      // producer delay. Measure readiness relative to the original request so
+      // our own queue depth cannot mask that variation. After a jump require
+      // a full window of stable delivery before draining the buffer again.
+      const int64_t ready = sample ? int64_t(glass - age + transit) - int64_t(f.asked) : 0;
+      if (!sample || !have_ready_ || f.seq != prev_seq + 1) {
+        steady_ = std::min(steady_, 0);
+      } else if (std::abs(ready - last_ready_) >= int64_t(3 * period_ / 4)) {
+        steady_ = -int(kWindow);
+      } else if (steady_ < int(kVotes)) {
+        ++steady_;
+      }
+      last_ready_ = ready;
+      have_ready_ = sample;
+      // A consistently late producer gains nothing from an earlier target.
+      on_time_ = sample && glass - age + f.lead <= f.asked && ready < 0;
+    }
     if (sample) {
       samples_[next_] = transit;
       next_ = (next_ + 1) % kWindow;
@@ -210,7 +233,9 @@ class FramePace {
   uint64_t issued_ = 0, last_seq_ = 0;
   uint64_t asked_ = 0;
   unsigned gaps_ = 0;
-  bool sparse_ = false;
+  bool sparse_ = false, desktop_ = false, have_ready_ = false, on_time_ = false;
+  int steady_ = 0;
+  int64_t last_ready_ = 0;
   unsigned next_ = 0, count_ = 0, missing_ = 0, vote_slot_ = 0;
   uint32_t later_ = 0, votes_ = 0, spare_ = 0, measured_spare_ = 0;
 };
