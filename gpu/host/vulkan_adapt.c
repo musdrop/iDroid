@@ -329,6 +329,7 @@ typedef struct Command {
     State state;
     uint32_t changed;  // D_* set since the last successful variant lookup
     VkResult failed;   // first deferred pipeline failure in this recording
+    int no_shader;     // began here, no pipeline binding or secondary execution
     int rendering;
     struct PassEntry* begun;  // the render pass the current rendering began, or 0
     VkFramebuffer* framebuffers;
@@ -393,6 +394,7 @@ typedef struct Device {
     _Atomic uint64_t stat_last_log_ns;
     _Atomic uint64_t stat_uds_flushes, stat_uds_writes, stat_uds_ns;
     _Atomic uint64_t stat_uds_skipped, stat_uds_joined, stat_uds_busy, stat_uds_max_ns;
+    _Atomic uint64_t stat_no_shader, stat_uds_unknown, stat_uds_retries, stat_uds_recovered;
     _Atomic uint64_t stat_draw_compile_ns, stat_draw_compile_max_ns;
     _Atomic uint64_t stat_submits, stat_submit_ns, stat_submit_max_ns;
     _Atomic uint64_t stat_variants, stat_prewarms, stat_variant_ns, stat_variant_max_ns;
@@ -606,6 +608,18 @@ static inline void flush_uds(Device* d);
 static UdsQueue* before_submit(Device* d, VkQueue q, const VkSubmitInfo2* last);
 static void maybe_log_stats(Device* d, uint64_t now);
 
+// The AHB acquire/release buffers contain barriers only and signal binary
+// semaphores on the presentation queue. They cannot access the image arrays.
+// Leave any preceding reader's completion marker intact, even on a shared queue.
+// Untracked buffers and secondary execution are always potential readers.
+static int may_read_arrays(Device* d, size_t count, const VkCommandBuffer* buffers) {
+    for (size_t i = 0; i < count; ++i) {
+        Command* c = command_of(buffers[i]);
+        if (!c || c->device != d || !c->no_shader) return 1;
+    }
+    return 0;
+}
+
 static VkResult VKAPI_CALL QueueSubmit2(VkQueue q, uint32_t n, const VkSubmitInfo2* s,
                                         VkFence fence) {
     Device* d = map_get(&queues, H(q));
@@ -675,8 +689,9 @@ static VkResult VKAPI_CALL QueueSubmit2(VkQueue q, uint32_t n, const VkSubmitInf
     }
     UdsQueue* marker = NULL;
     if (d->coalesce_uds) {
-        if (commands_count) marker = before_submit(d, q, &s[n - 1]);
-        else flush_uds(d);
+        if (!commands_count) flush_uds(d);
+        else if (may_read_arrays(d, commands_count, cmd)) marker = before_submit(d, q, &s[n - 1]);
+        else atomic_fetch_add_explicit(&d->stat_no_shader, 1, memory_order_relaxed);
     }
     uint64_t t0 = d->coalesce_uds ? adapt_now_ns() : 0;
     r = d->QueueSubmit(q, n, subs, fence);
@@ -907,18 +922,20 @@ static void mirror_direct(Device* d, const VkWriteDescriptorSet* w) {
 }
 
 // UPDATE_UNUSED_WHILE_PENDING does not allow rewriting even an identical descriptor
-// that a pending draw reads. Check every queue's last ALL_COMMANDS signal once per
-// batch, without waiting. A missing completion marker always disables gap filling.
-static int queues_complete(Device* d) {
-    if (d->extra_queues || !d->GetSemaphoreCounterValue) return 0;
+// that a pending draw reads. Check the last ALL_COMMANDS signal on every queue
+// that could read the arrays. Only a known, incomplete counter merits a retry.
+typedef enum { UDS_UNKNOWN, UDS_IN_FLIGHT, UDS_IDLE } UdsProgress;
+static UdsProgress array_progress(Device* d) {
+    if (d->extra_queues || !d->GetSemaphoreCounterValue) return UDS_UNKNOWN;
+    UdsProgress state = UDS_IDLE;
     for (unsigned i = 0; i < 8 && d->submitted[i].queue; i++) {
         UdsQueue* q = &d->submitted[i];
         uint64_t value;
         if (q->submitting || !q->progress ||
-            d->GetSemaphoreCounterValue(d->handle, q->progress, &value) != VK_SUCCESS ||
-            value < q->value) return 0;
+            d->GetSemaphoreCounterValue(d->handle, q->progress, &value) != VK_SUCCESS) return UDS_UNKNOWN;
+        if (value < q->value) state = UDS_IN_FLIGHT;
     }
-    return 1;
+    return state;
 }
 
 enum { UDS_BATCH = 4096, UDS_PADDING = 4096, UDS_GAP = 512 };
@@ -942,6 +959,17 @@ static int reserve_uds(Device* d, uint32_t n) {
     return 1;
 }
 
+static void send_uds(Device* d, uint32_t nw, VkWriteDescriptorSet* writes) {
+    uint64_t t0 = adapt_now_ns();
+    d->UpdateDescriptorSets(d->handle, nw, writes, 0, NULL);
+    uint64_t dt = adapt_now_ns() - t0;
+    atomic_fetch_add_explicit(&d->stat_uds_flushes, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&d->stat_uds_writes, nw, memory_order_relaxed);
+    atomic_fetch_add_explicit(&d->stat_uds_ns, dt, memory_order_relaxed);
+    atomic_max_u64(&d->stat_uds_max_ns, dt);
+}
+
+// May send one exact prefix while holding uds_lock. The caller sends the tail.
 static uint32_t coalesce_pending_uds(Device* d, PendingUds* e, uint32_t n, VkDescriptorImageInfo* infos,
                                      uint32_t room, VkWriteDescriptorSet* writes) {
     if (!n) return 0;
@@ -957,7 +985,8 @@ static uint32_t coalesce_pending_uds(Device* d, PendingUds* e, uint32_t n, VkDes
         }
     }
     uint32_t nw = 0, used = 0, skipped = 0, joined = 0, unchanged = 0;
-    int idle = -1;
+    int checked = 0, retry = 0;
+    UdsProgress progress = UDS_UNKNOWN;
     for (uint32_t i = 0; i < u; ++i) {
         PendingUds* p = &e[i];
         UdsSet* s = p->binding < 2 ? mirror_set(d, p->set) : NULL;
@@ -978,8 +1007,21 @@ static uint32_t coalesce_pending_uds(Device* d, PendingUds* e, uint32_t n, VkDes
                 // Unchanged slots explicitly written in this batch are safe even
                 // when busy. Keeping them can preserve a contiguous write.
                 int requested = gap == unchanged;
-                if (!requested && idle < 0) idle = queues_complete(d);
-                if (requested || idle == 1) {
+                if (!requested && !checked) {
+                    progress = array_progress(d);
+                    checked = 1;
+                    // An exact write costs about half a millisecond on the 910.
+                    // Do necessary work first, then check again at the next gap.
+                    // Never sleep or block the submitting thread on a GPU wait.
+                    if (progress == UDS_IN_FLIGHT && !retry && u - i >= 3) {
+                        send_uds(d, nw, writes);
+                        nw = used = 0;
+                        same = checked = 0;
+                        retry = 1;
+                        atomic_fetch_add_explicit(&d->stat_uds_retries, 1, memory_order_relaxed);
+                    }
+                }
+                if (requested || progress == UDS_IDLE) {
                     uint32_t j = 0;
                     for (; j < gap; j++) {
                         UdsSlot v = a->slots[p->elem - gap + j];
@@ -1005,7 +1047,10 @@ static uint32_t coalesce_pending_uds(Device* d, PendingUds* e, uint32_t n, VkDes
     }
     atomic_fetch_add_explicit(&d->stat_uds_skipped, skipped, memory_order_relaxed);
     atomic_fetch_add_explicit(&d->stat_uds_joined, joined, memory_order_relaxed);
-    if (!idle) atomic_fetch_add_explicit(&d->stat_uds_busy, 1, memory_order_relaxed);
+    if (progress == UDS_IN_FLIGHT) atomic_fetch_add_explicit(&d->stat_uds_busy, 1, memory_order_relaxed);
+    if (checked && progress == UDS_UNKNOWN)
+        atomic_fetch_add_explicit(&d->stat_uds_unknown, 1, memory_order_relaxed);
+    if (retry && joined) atomic_fetch_add_explicit(&d->stat_uds_recovered, 1, memory_order_relaxed);
     return nw;
 }
 
@@ -1016,15 +1061,7 @@ static void flush_uds_locked(Device* d) {
                                        d->uds_writes);
     d->uds_count = 0;
     d->uds_nsets = 0;
-    if (nw) {
-        uint64_t t0 = adapt_now_ns();
-        d->UpdateDescriptorSets(d->handle, nw, d->uds_writes, 0, NULL);
-        uint64_t dt = adapt_now_ns() - t0;
-        atomic_fetch_add_explicit(&d->stat_uds_flushes, 1, memory_order_relaxed);
-        atomic_fetch_add_explicit(&d->stat_uds_writes, nw, memory_order_relaxed);
-        atomic_fetch_add_explicit(&d->stat_uds_ns, dt, memory_order_relaxed);
-        atomic_max_u64(&d->stat_uds_max_ns, dt);
-    }
+    if (nw) send_uds(d, nw, d->uds_writes);
     // Clear uds_pending only after the driver update finishes while still holding uds_lock,
     // so concurrent QueueSubmit2 / SignalSemaphore / DestroyImageView callers cannot bypass the
     // lock and observe stale descriptors or destroy an in-flight view.
@@ -1055,14 +1092,21 @@ static void maybe_log_stats(Device* d, uint64_t now) {
     uint64_t peak = atomic_exchange_explicit(&d->stat_uds_max_ns, 0, memory_order_relaxed);
     uint64_t draw = atomic_exchange_explicit(&d->stat_draw_compile_ns, 0, memory_order_relaxed);
     uint64_t worst = atomic_exchange_explicit(&d->stat_draw_compile_max_ns, 0, memory_order_relaxed);
+    uint64_t bypass = atomic_exchange_explicit(&d->stat_no_shader, 0, memory_order_relaxed);
+    uint64_t unknown = atomic_exchange_explicit(&d->stat_uds_unknown, 0, memory_order_relaxed);
+    uint64_t retries = atomic_exchange_explicit(&d->stat_uds_retries, 0, memory_order_relaxed);
+    uint64_t recovered = atomic_exchange_explicit(&d->stat_uds_recovered, 0, memory_order_relaxed);
     say("60s stats: uds=%llu flushes/%llu writes (%.1f ms), submit=%llu (%.1f ms, max %.1f ms), "
         "variants=%llu (prewarm=%llu, %.1f ms, max %.1f ms), fb_cache=%llu hits/%llu misses, "
-        "uds_skipped=%llu joined=%llu busy=%llu max=%.1f ms, draw_compile=%.1f ms max=%.1f ms",
+        "uds_skipped=%llu joined=%llu busy=%llu max=%.1f ms, draw_compile=%.1f ms max=%.1f ms, "
+        "no_shader=%llu unknown=%llu retry=%llu recovered=%llu",
         (unsigned long long)uf, (unsigned long long)uw, (double)un / 1e6,
         (unsigned long long)sc, (double)sn / 1e6, (double)sm / 1e6,
         (unsigned long long)vc, (unsigned long long)vp, (double)vn / 1e6, (double)vm / 1e6,
         (unsigned long long)fh, (unsigned long long)fm, (unsigned long long)skip,
-        (unsigned long long)join, (unsigned long long)busy, peak / 1e6, draw / 1e6, worst / 1e6);
+        (unsigned long long)join, (unsigned long long)busy, peak / 1e6, draw / 1e6, worst / 1e6,
+        (unsigned long long)bypass, (unsigned long long)unknown, (unsigned long long)retries,
+        (unsigned long long)recovered);
 }
 
 static VkResult VKAPI_CALL CreateSemaphore(VkDevice dev, const VkSemaphoreCreateInfo* info,
@@ -1206,10 +1250,14 @@ static VkResult VKAPI_CALL QueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo
                                        VkFence fence) {
     Device* d = map_get(&queues, H(q));
     if (d->coalesce_uds) {
-        uint32_t i = 0;
-        while (i < n && !s[i].commandBufferCount) i++;
-        if (i < n) before_submit(d, q, NULL);
-        else flush_uds(d);
+        int commands_seen = 0, reader = 0;
+        for (uint32_t i = 0; i < n && !reader; ++i) {
+            commands_seen |= s[i].commandBufferCount != 0;
+            reader = may_read_arrays(d, s[i].commandBufferCount, s[i].pCommandBuffers);
+        }
+        if (reader) before_submit(d, q, NULL);
+        else if (!commands_seen) flush_uds(d);
+        else atomic_fetch_add_explicit(&d->stat_no_shader, 1, memory_order_relaxed);
     }
     uint64_t t0 = (d && d->coalesce_uds) ? adapt_now_ns() : 0;
     VkResult r = d->QueueSubmit(q, n, s, fence);
@@ -1953,6 +2001,7 @@ static void reset_state(Command* c) {
     c->bound_real = VK_NULL_HANDLE;
     c->changed = 0;
     c->failed = VK_SUCCESS;
+    c->no_shader = 0;
     c->rendering = 0;
     c->begun = NULL;
     memset(&c->state, 0, sizeof c->state);
@@ -1965,7 +2014,9 @@ static VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer cb,
                                               const VkCommandBufferBeginInfo* info) {
     Command* c = command_of(cb);
     reset_state(c);
-    return c->device->BeginCommandBuffer(cb, info);
+    VkResult r = c->device->BeginCommandBuffer(cb, info);
+    c->no_shader = r == VK_SUCCESS;
+    return r;
 }
 
 static VkResult VKAPI_CALL EndCommandBuffer(VkCommandBuffer cb) {
@@ -2539,9 +2590,16 @@ static void VKAPI_CALL DestroyPipeline(VkDevice dev, VkPipeline pipeline,
     free(p);
 }
 
+static void VKAPI_CALL CmdExecuteCommands(VkCommandBuffer cb, uint32_t n, const VkCommandBuffer* buffers) {
+    Command* c = command_of(cb);
+    c->no_shader = 0;
+    c->device->CmdExecuteCommands(cb, n, buffers);
+}
+
 static void VKAPI_CALL CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint point,
                                        VkPipeline pipeline) {
     Command* c = command_of(cb);
+    c->no_shader = 0;
     if (point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
         Pipe* p = map_get(&pipes, H(pipeline));
         if (p) {
@@ -4590,7 +4648,7 @@ static const Entry device_entries[] = {
     E(CmdBeginRendering), {"vkCmdBeginRenderingKHR", (PFN_vkVoidFunction)CmdBeginRendering},
     E(CmdEndRendering), {"vkCmdEndRenderingKHR", (PFN_vkVoidFunction)CmdEndRendering},
     E(AllocateCommandBuffers), E(FreeCommandBuffers), E(BeginCommandBuffer), E(EndCommandBuffer),
-    E(ResetCommandBuffer), E(ResetCommandPool), E(DestroyCommandPool),
+    E(ResetCommandBuffer), E(ResetCommandPool), E(DestroyCommandPool), E(CmdExecuteCommands),
     E(CreateGraphicsPipelines), E(CreateComputePipelines), E(DestroyPipeline), E(CmdBindPipeline), E(CmdDraw),
     E(CreatePipelineCache), E(GetPipelineCacheData),
     E(CmdDrawIndexed), E(CmdDrawIndirect), E(CmdDrawIndexedIndirect),

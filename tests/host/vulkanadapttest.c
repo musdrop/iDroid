@@ -488,7 +488,7 @@ static void VKAPI_CALL mock_count_uds(VkDevice dev, uint32_t nw, const VkWriteDe
 
 static VkDescriptorImageInfo observed[65536];
 static unsigned image_writes, image_slots, counter_reads;
-static uint64_t completed;
+static uint64_t completed, complete_after_write;
 static VkResult counter_result, submit_result;
 
 static VkResult VKAPI_CALL alloc_array(VkDevice dev, const VkDescriptorSetAllocateInfo* info,
@@ -518,9 +518,17 @@ static VkResult VKAPI_CALL read_progress(VkDevice dev, VkSemaphore sem, uint64_t
 }
 
 static VkResult VKAPI_CALL submit_array(VkQueue q, uint32_t n, const VkSubmitInfo* s, VkFence fence) {
-    if (n && s[0].commandBufferCount) assert(!queues_complete(map_get(&queues, H(q))));
+    Device* d = map_get(&queues, H(q));
+    if (n && may_read_arrays(d, s[0].commandBufferCount, s[0].pCommandBuffers))
+        assert(array_progress(d) != UDS_IDLE);
     return submit_result;
 }
+
+static VkResult VKAPI_CALL begin_array(VkCommandBuffer cb, const VkCommandBufferBeginInfo* info) {
+    return VK_SUCCESS;
+}
+static void VKAPI_CALL execute_array(VkCommandBuffer cb, uint32_t n, const VkCommandBuffer* buffers) {}
+static void VKAPI_CALL bind_array(VkCommandBuffer cb, VkPipelineBindPoint point, VkPipeline pipe) {}
 
 static void VKAPI_CALL write_array(VkDevice dev, uint32_t nw, const VkWriteDescriptorSet* w,
                                    uint32_t nc, const VkCopyDescriptorSet* c) {
@@ -532,6 +540,10 @@ static void VKAPI_CALL write_array(VkDevice dev, uint32_t nw, const VkWriteDescr
         memcpy(observed + w[i].dstArrayElement, w[i].pImageInfo, w[i].descriptorCount * sizeof *observed);
     }
     for (uint32_t i = 0; i < nc; ++i) observed[c[i].dstArrayElement] = observed[c[i].srcArrayElement];
+    if (complete_after_write) {
+        completed = complete_after_write;
+        complete_after_write = 0;
+    }
 }
 
 static void sparse_images(Device* d, VkDescriptorSet set, unsigned n, unsigned step, uintptr_t base,
@@ -556,6 +568,7 @@ static void bindless_images(void) {
                 .uds_lock = PTHREAD_MUTEX_INITIALIZER, .AllocateDescriptorSets = alloc_array,
                 .ResetDescriptorPool = reset_array, .CreateSemaphore = make_progress,
                 .DestroySemaphore = drop_progress, .GetSemaphoreCounterValue = read_progress,
+                .BeginCommandBuffer = begin_array, .CmdExecuteCommands = execute_array, .CmdBindPipeline = bind_array,
                 .QueueSubmit = submit_array, .UpdateDescriptorSets = write_array,
                 .DestroyImageView = fb_test_noop_destroy_view};
     VkQueue q = (VkQueue)(uintptr_t)0x9801, other = (VkQueue)(uintptr_t)0x9802;
@@ -597,8 +610,27 @@ static void bindless_images(void) {
     VkSubmitInfo2 batch = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1,
                            .pCommandBufferInfos = &cmd, .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &sig};
     assert(QueueSubmit2(q, 1, &batch, VK_NULL_HANDLE) == VK_SUCCESS);
+    // The display's acquire/release commands signal only a binary semaphore.
+    // They must neither flush unrelated writes nor erase a real reader on q.
+    Command display = {.device = &d};
+    VkCommandBufferSubmitInfo barrier = cmd;
+    barrier.commandBuffer = (VkCommandBuffer)(uintptr_t)0x9866;
+    VkSemaphoreSubmitInfo binary = sig;
+    binary.value = 0;
+    binary.semaphore = (VkSemaphore)(uintptr_t)0x9877;
+    VkSubmitInfo2 present = batch;
+    present.pCommandBufferInfos = &barrier;
+    present.pSignalSemaphoreInfos = &binary;
+    map_put(&commands, H(barrier.commandBuffer), &display);
+    assert(BeginCommandBuffer(barrier.commandBuffer, NULL) == VK_SUCCESS);
+    UpdateDescriptorSets(d.handle, 1, mixed, 0, NULL);
+    assert(QueueSubmit2(other, 1, &present, VK_NULL_HANDLE) == VK_SUCCESS);
+    assert(QueueSubmit2(q, 1, &present, VK_NULL_HANDLE) == VK_SUCCESS);
+    assert(d.uds_count == 1 && d.stat_no_shader == 2 && !d.submitted[1].queue);
+    assert(array_progress(&d) == UDS_IN_FLIGHT);
+    flush_uds(&d);
     sparse_images(&d, set, 23, 4, 200, 23, 23);
-    assert(counter_reads == 1 && d.stat_uds_busy == 1);
+    assert(counter_reads == 2 && d.stat_uds_busy == 1 && d.stat_uds_retries == 1);
     VkDescriptorImageInfo contiguous[] = {observed[4], observed[1], observed[2], observed[3], observed[0]};
     VkWriteDescriptorSet run = init;
     run.descriptorCount = 5;
@@ -607,13 +639,29 @@ static void bindless_images(void) {
     UpdateDescriptorSets(d.handle, 1, &run, 0, NULL);
     flush_uds(&d);
     assert(image_writes == 1 && image_slots == 5 && !counter_reads);
-    assert(d.stat_uds_skipped == 23 && d.stat_uds_joined == 22);
-    completed = 1;
+    assert(d.stat_uds_skipped == 24 && d.stat_uds_joined == 22);
+    complete_after_write = 1;
+    sparse_images(&d, set, 23, 4, 250, 2, 86);
+    assert(counter_reads == 2 && d.stat_uds_recovered == 1 && d.stat_uds_joined == 43);
+    assert(observed[2].imageView == mid.imageView);
     counter_result = VK_ERROR_DEVICE_LOST;
     sparse_images(&d, set, 2, 4, 300, 2, 2);
+    assert(d.stat_uds_unknown == 1);
     counter_result = VK_SUCCESS;
     assert(QueueSubmit2(q, 0, NULL, VK_NULL_HANDLE) == VK_SUCCESS);
     sparse_images(&d, set, 2, 4, 400, 1, 5);
+    CmdExecuteCommands(barrier.commandBuffer, 1, &cmd.commandBuffer);
+    assert(QueueSubmit2(other, 1, &present, VK_NULL_HANDLE) == VK_SUCCESS);
+    assert(array_progress(&d) == UDS_UNKNOWN);
+    assert(BeginCommandBuffer(barrier.commandBuffer, NULL) == VK_SUCCESS);
+    assert(display.no_shader);
+    CmdBindPipeline(barrier.commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)(uintptr_t)1);
+    assert(!display.no_shader);
+    reset_state(&display);
+    assert(!display.no_shader);
+    map_take(&commands, H(barrier.commandBuffer));
+    atomic_fetch_add(&command_epoch, 1);
+    puts("Vulkan adapter: AHB barrier submissions, secondary readers and in-flight progress passed");
     sig.value = 2;
     assert(QueueSubmit2(other, 1, &batch, VK_NULL_HANDLE) == VK_SUCCESS);
     sparse_images(&d, set, 2, 4, 500, 2, 2);
@@ -660,7 +708,7 @@ static void bindless_images(void) {
     submit_result = VK_ERROR_OUT_OF_HOST_MEMORY;
     assert(QueueSubmit2(q, 1, &batch, VK_NULL_HANDLE) == submit_result);
     submit_result = VK_SUCCESS;
-    assert(!queues_complete(&d));
+    assert(array_progress(&d) == UDS_UNKNOWN);
     VkCopyDescriptorSet copy = {VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, NULL, set, 0, 4, set, 0, 0, 1};
     UpdateDescriptorSets(d.handle, 0, NULL, 1, &copy);
     assert(!mirror_set(&d, set));
