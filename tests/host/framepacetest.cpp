@@ -32,11 +32,12 @@ struct Stream {
   FramePace pace;
   uint64_t period, beat = 1000000000ull;
   uint32_t swap = 0;
+  bool desktop = false;
   explicit Stream(uint64_t p) : period(p) {}
 
   uint64_t issue() {
     beat += period;
-    return pace.not_before(++swap, beat + period + kLead, beat, kLead, period);
+    return pace.not_before(++swap, beat + period + kLead, beat, kLead, period, desktop);
   }
   void frame(uint64_t before, uint64_t copy, unsigned late = 0, bool feedback = true) {
     const auto target = issue() + period / 4;
@@ -143,6 +144,23 @@ int main() {
     s.beat += 150 * p;
     s.issue();
     check(!s.pace.later() && !s.pace.budget_ns(), "a long idle expires the estimate and tier");
+  }
+  for (uint64_t p : {k60, uint64_t(1000000000 / 90), k120}) {
+    for (bool measured : {false, true}) {
+      Stream s(p);
+      s.desktop = true;
+      for (int i = 0; i < 3; ++i) s.frame(p / 4, p / 8, 1);
+      for (int i = 0; i < 5; ++i) s.frame(p / 2, p / 8, 0, measured);
+      s.beat += p;
+      s.frame(p / 2, p / 8, 0, measured);
+      check(s.pace.later() == 1, "desktop requires a full vote window");
+      s.frame(p / 2, p / 8, 0, measured);
+      check(s.pace.later() == 1, "no desktop recovery into a busy presentation slot");
+      s.beat += p;
+      s.issue();
+      check(s.pace.later() == (measured && p != k60 ? 0u : 1u),
+            "only a high refresh desktop with measured slack reclaims an earlier free slot");
+    }
   }
   {
     Stream s(k120);

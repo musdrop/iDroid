@@ -3551,6 +3551,9 @@ void* show_swaps(void*) {
   std::vector<SwapEvent> shown;  // the signals of the swap on the glass
   bool settle = false;
   uint64_t last_present_ms = 0;
+  const bool desktop = threads::g_nice_compositor != nullptr;
+  unsigned frames = 0, timed = 0, held = 0, recovered = 0;
+  uint64_t queue_max = 0, present_max = 0;
   auto mark_done = [&](uint64_t seq) {
     if (!seq) return;
     {
@@ -3624,6 +3627,7 @@ void* show_swaps(void*) {
       continue;
     }
     const bool trace_frames = log_on(Log::kFrames);
+    const uint64_t taken_ns = desktop ? frames_now_ns() : 0;
     const uint64_t taken_ms = trace_frames ? frames_now_ms() : 0;
     const bool composed = Composer::composes(swap);
     bool copied = false;
@@ -3639,8 +3643,10 @@ void* show_swaps(void*) {
     if (asked_ns) {
       std::lock_guard<std::mutex> hold(g_frame_info.lock);
       auto& pace = g_frame_info.pace;
-      not_before_ns = pace.not_before(swap.id, asked_ns, swap.queued_ns, lead_ns, period_ns);
+      const uint32_t previous = pace.later();
+      not_before_ns = pace.not_before(swap.id, asked_ns, swap.queued_ns, lead_ns, period_ns, desktop);
       kept = pace.later();
+      if (desktop && kept < previous) ++recovered;
     }
     if (composed) {
       for (const SwapEvent& e : swap.waits)
@@ -3660,6 +3666,18 @@ void* show_swaps(void*) {
                        g_display_hidden.load(std::memory_order_acquire));
     }
     last_present_ms = frames_now_ms();
+    if (desktop && !hidden && !composed && swap.queued_ns && taken_ns >= swap.queued_ns) {
+      queue_max = std::max(queue_max, taken_ns - swap.queued_ns);
+      present_max = std::max(present_max, frames_now_ns() - taken_ns);
+      timed += asked_ns != 0;
+      held += kept != 0;
+      if (++frames == 512) {
+        logf("ikernel: desktop swaps=512 timed=%u held=%u depth_drops=%u queue_max_us=%llu present_max_us=%llu",
+             timed, held, recovered, (unsigned long long)(queue_max / 1000), (unsigned long long)(present_max / 1000));
+        frames = timed = held = recovered = 0;
+        queue_max = present_max = 0;
+      }
+    }
     const bool display_hidden = hidden && !g_front_on_host.load();
     g_display_hidden.store(display_hidden, std::memory_order_release);
     if (asked_ns && copied) {

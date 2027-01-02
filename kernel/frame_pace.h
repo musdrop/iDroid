@@ -23,7 +23,8 @@ class FramePace {
 
   // Retain the target as it was at issue. Feedback can arrive several swaps
   // later, after a phase change, or after a different queue depth was chosen.
-  uint64_t not_before(uint32_t swap, uint64_t asked, uint64_t given, uint64_t lead, uint64_t period) {
+  uint64_t not_before(uint32_t swap, uint64_t asked, uint64_t given, uint64_t lead, uint64_t period,
+                      bool fast_recovery = false) {
     if (!period || !asked || !lead) return 0;
     if (period != period_ || given < given_ || given - given_ >= 120 * period) {
       *this = {};
@@ -38,7 +39,7 @@ class FramePace {
       clear_votes();
       for (auto& f : pending_) f = {};
       last_seq_ = issued_;
-    } else if (later_ && spare_ >= 16) {
+    } else if (later_ && (spare_ >= 16 || (fast_recovery && period <= 12000000 && measured_spare_ >= 6))) {
       // Only step down when the earlier target clears the previous swap's
       // target by at least 3/4 refresh (e.g. a skipped beat). Sending two
       // consecutive transactions with the same desiredPresentTime stalls
@@ -155,6 +156,10 @@ class FramePace {
     gpu_miss_needs_[vote_slot_] = gpu_need;
     vote_slot_ = (vote_slot_ + 1) % kVotes;
     spare_ = !miss && spare ? std::min(spare_ + 1, 16u) : 0;
+    // At high refresh a desktop can skip several beats between swaps. Use an
+    // entire clean vote window with measured transit to reclaim a free beat.
+    // A reply alone, an old tier or a missing timestamp cannot speed recovery.
+    measured_spare_ = !miss && spare && sample && estimate ? std::min(measured_spare_ + 1, kVotes) : 0;
     if (later_ < most(period_) && __builtin_popcount(votes_) >= 3) {
       uint64_t strongest = 0;
       for (uint64_t n : gpu_miss_needs_) strongest = std::max(strongest, n);
@@ -170,7 +175,7 @@ class FramePace {
 
  private:
   void clear_votes() {
-    votes_ = spare_ = 0;
+    votes_ = spare_ = measured_spare_ = 0;
     vote_slot_ = 0;
     for (auto& n : gpu_miss_needs_) n = 0;
   }
@@ -185,7 +190,7 @@ class FramePace {
   uint64_t period_ = 0, given_ = 0, last_ = 0, last_target_ = 0, budget_ = 0, gpu_lead_ = 0;
   uint64_t issued_ = 0, last_seq_ = 0;
   unsigned next_ = 0, count_ = 0, missing_ = 0, vote_slot_ = 0;
-  uint32_t later_ = 0, votes_ = 0, spare_ = 0;
+  uint32_t later_ = 0, votes_ = 0, spare_ = 0, measured_spare_ = 0;
 };
 
 }  // namespace idroid
