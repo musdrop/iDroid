@@ -134,4 +134,3 @@ Link-avoid-packing-varyings-when-unpacked-locations-.patch
 Runtime-skip-null-descriptor-tail-writes-on-Maleoon.patch
 Lower-hoist-slot-occupancy-and-make-plain-2D-runtime.patch
 Runtime-compact-Set-1-texture-arrays-on-Huawei-Maleo.patch
-Runtime-import-Android-AHardwareBuffer-BLOB-for-Shar.patch
