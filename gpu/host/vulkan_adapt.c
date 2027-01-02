@@ -396,6 +396,7 @@ typedef struct Device {
     _Atomic uint64_t stat_uds_flushes, stat_uds_writes, stat_uds_ns;
     _Atomic uint64_t stat_uds_skipped, stat_uds_joined, stat_uds_busy, stat_uds_max_ns;
     _Atomic uint64_t stat_no_shader, stat_uds_unknown, stat_uds_retries, stat_uds_recovered;
+    _Atomic uint64_t stat_uds_extra_checks, stat_uds_late_recovered;
     _Atomic uint64_t stat_draw_compile_ns, stat_draw_compile_max_ns;
     _Atomic uint64_t stat_submits, stat_submit_ns, stat_submit_max_ns;
     _Atomic uint64_t stat_variants, stat_prewarms, stat_variant_ns, stat_variant_max_ns;
@@ -970,7 +971,9 @@ static void send_uds(Device* d, uint32_t nw, VkWriteDescriptorSet* writes) {
     atomic_max_u64(&d->stat_uds_max_ns, dt);
 }
 
-// May send one exact prefix while holding uds_lock. The caller sends the tail.
+// Each prefix contains only requested slots while any queue may still be
+// reading the array. Never wait for a semaphore. Check again only after
+// useful driver work, and only with enough entries remaining to amortize it.
 static uint32_t coalesce_pending_uds(Device* d, PendingUds* e, uint32_t n, VkDescriptorImageInfo* infos,
                                      uint32_t room, VkWriteDescriptorSet* writes) {
     if (!n) return 0;
@@ -986,7 +989,8 @@ static uint32_t coalesce_pending_uds(Device* d, PendingUds* e, uint32_t n, VkDes
         }
     }
     uint32_t nw = 0, used = 0, skipped = 0, joined = 0, unchanged = 0;
-    int checked = 0, retry = 0;
+    int checked = 0;
+    unsigned prefixes = 0;
     UdsProgress progress = UDS_UNKNOWN;
     for (uint32_t i = 0; i < u; ++i) {
         PendingUds* p = &e[i];
@@ -1011,16 +1015,20 @@ static uint32_t coalesce_pending_uds(Device* d, PendingUds* e, uint32_t n, VkDes
                 if (!requested && !checked) {
                     progress = array_progress(d);
                     checked = 1;
-                    // An exact write costs about half a millisecond on the 910.
-                    // Do necessary work first, then check again at the next gap.
-                    // Never sleep or block the submitting thread on a GPU wait.
-                    if (progress == UDS_IN_FLIGHT && !retry && u - i >= 3) {
-                        send_uds(d, nw, writes);
-                        nw = used = 0;
-                        same = checked = 0;
-                        retry = 1;
+                    if (prefixes > 1)
+                        atomic_fetch_add_explicit(&d->stat_uds_extra_checks, 1, memory_order_relaxed);
+                }
+                // A single exact write (~0.48 ms on the 910) often ends too
+                // early to see completion. Bound the split to 1 + 3 + 6 writes
+                // on a sparse run, then send the rest together even if busy.
+                if (!requested && progress == UDS_IN_FLIGHT &&
+                    ((!prefixes && u - i >= 3) || (prefixes == 1 && nw >= 3 && u - i >= 5) ||
+                     (prefixes == 2 && nw >= 6 && u - i >= 8))) {
+                    send_uds(d, nw, writes);
+                    nw = used = 0;
+                    same = checked = 0;
+                    if (++prefixes == 1)
                         atomic_fetch_add_explicit(&d->stat_uds_retries, 1, memory_order_relaxed);
-                    }
                 }
                 if (requested || progress == UDS_IDLE) {
                     uint32_t j = 0;
@@ -1051,7 +1059,10 @@ static uint32_t coalesce_pending_uds(Device* d, PendingUds* e, uint32_t n, VkDes
     if (progress == UDS_IN_FLIGHT) atomic_fetch_add_explicit(&d->stat_uds_busy, 1, memory_order_relaxed);
     if (checked && progress == UDS_UNKNOWN)
         atomic_fetch_add_explicit(&d->stat_uds_unknown, 1, memory_order_relaxed);
-    if (retry && joined) atomic_fetch_add_explicit(&d->stat_uds_recovered, 1, memory_order_relaxed);
+    if (prefixes && joined) {
+        atomic_fetch_add_explicit(&d->stat_uds_recovered, 1, memory_order_relaxed);
+        if (prefixes > 1) atomic_fetch_add_explicit(&d->stat_uds_late_recovered, 1, memory_order_relaxed);
+    }
     return nw;
 }
 
@@ -1097,17 +1108,19 @@ static void maybe_log_stats(Device* d, uint64_t now) {
     uint64_t unknown = atomic_exchange_explicit(&d->stat_uds_unknown, 0, memory_order_relaxed);
     uint64_t retries = atomic_exchange_explicit(&d->stat_uds_retries, 0, memory_order_relaxed);
     uint64_t recovered = atomic_exchange_explicit(&d->stat_uds_recovered, 0, memory_order_relaxed);
+    uint64_t extra = atomic_exchange_explicit(&d->stat_uds_extra_checks, 0, memory_order_relaxed);
+    uint64_t late = atomic_exchange_explicit(&d->stat_uds_late_recovered, 0, memory_order_relaxed);
     say("60s stats: uds=%llu flushes/%llu writes (%.1f ms), submit=%llu (%.1f ms, max %.1f ms), "
         "variants=%llu (prewarm=%llu, %.1f ms, max %.1f ms), fb_cache=%llu hits/%llu misses, "
         "uds_skipped=%llu joined=%llu busy=%llu max=%.1f ms, draw_compile=%.1f ms max=%.1f ms, "
-        "no_shader=%llu unknown=%llu retry=%llu recovered=%llu",
+        "no_shader=%llu unknown=%llu retry=%llu recovered=%llu extra_checks=%llu late_recovered=%llu",
         (unsigned long long)uf, (unsigned long long)uw, (double)un / 1e6,
         (unsigned long long)sc, (double)sn / 1e6, (double)sm / 1e6,
         (unsigned long long)vc, (unsigned long long)vp, (double)vn / 1e6, (double)vm / 1e6,
         (unsigned long long)fh, (unsigned long long)fm, (unsigned long long)skip,
         (unsigned long long)join, (unsigned long long)busy, peak / 1e6, draw / 1e6, worst / 1e6,
         (unsigned long long)bypass, (unsigned long long)unknown, (unsigned long long)retries,
-        (unsigned long long)recovered);
+        (unsigned long long)recovered, (unsigned long long)extra, (unsigned long long)late);
 }
 
 static VkResult VKAPI_CALL CreateSemaphore(VkDevice dev, const VkSemaphoreCreateInfo* info,

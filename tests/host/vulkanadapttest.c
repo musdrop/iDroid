@@ -488,6 +488,7 @@ static void VKAPI_CALL mock_count_uds(VkDevice dev, uint32_t nw, const VkWriteDe
 
 static VkDescriptorImageInfo observed[65536];
 static unsigned image_writes, image_slots, counter_reads;
+static unsigned complete_at_count;
 static uint64_t completed, complete_after_write;
 static VkResult counter_result, submit_result;
 
@@ -540,9 +541,10 @@ static void VKAPI_CALL write_array(VkDevice dev, uint32_t nw, const VkWriteDescr
         memcpy(observed + w[i].dstArrayElement, w[i].pImageInfo, w[i].descriptorCount * sizeof *observed);
     }
     for (uint32_t i = 0; i < nc; ++i) observed[c[i].dstArrayElement] = observed[c[i].srcArrayElement];
-    if (complete_after_write) {
+    if (complete_after_write && image_writes >= complete_at_count) {
         completed = complete_after_write;
         complete_after_write = 0;
+        complete_at_count = 0;
     }
 }
 
@@ -630,7 +632,8 @@ static void bindless_images(void) {
     assert(array_progress(&d) == UDS_IN_FLIGHT);
     flush_uds(&d);
     sparse_images(&d, set, 23, 4, 200, 23, 23);
-    assert(counter_reads == 2 && d.stat_uds_busy == 1 && d.stat_uds_retries == 1);
+    assert(counter_reads == 4 && d.stat_uds_busy == 1 && d.stat_uds_retries == 1);
+    assert(d.stat_uds_extra_checks == 2 && !d.stat_uds_late_recovered);
     VkDescriptorImageInfo contiguous[] = {observed[4], observed[1], observed[2], observed[3], observed[0]};
     VkWriteDescriptorSet run = init;
     run.descriptorCount = 5;
@@ -644,6 +647,18 @@ static void bindless_images(void) {
     sparse_images(&d, set, 23, 4, 250, 2, 86);
     assert(counter_reads == 2 && d.stat_uds_recovered == 1 && d.stat_uds_joined == 43);
     assert(observed[2].imageView == mid.imageView);
+    completed = 0;
+    complete_after_write = 1;
+    complete_at_count = 4;
+    sparse_images(&d, set, 23, 4, 4000, 5, 77);
+    assert(counter_reads == 3 && d.stat_uds_late_recovered == 1);
+    completed = 0;
+    complete_after_write = 1;
+    complete_at_count = 10;
+    sparse_images(&d, set, 23, 4, 5000, 11, 59);
+    assert(counter_reads == 4 && d.stat_uds_late_recovered == 2);
+    assert(observed[2].imageView == mid.imageView);
+    puts("Vulkan adapter: sparse tails recover after four and ten exact writes passed");
     counter_result = VK_ERROR_DEVICE_LOST;
     sparse_images(&d, set, 2, 4, 300, 2, 2);
     assert(d.stat_uds_unknown == 1);
