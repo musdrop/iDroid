@@ -23,6 +23,15 @@ constexpr uint32_t make_pp(uint32_t qos, int relpri = 0, uint32_t flags = 0, uin
 }  // namespace
 
 int main() {
+  const auto swap = qn::pack_state(qn::kQosUserInteractive, false, false) | qn::kStateCompositorBit;
+  const auto hidden = qn::apply_policy_state(swap, {0, qn::PolicyOp::kSetBackground, 1});
+  const auto shown = qn::apply_policy_state(hidden, {0, qn::PolicyOp::kSetBackground, 0});
+  const auto low = qn::apply_policy_state(shown, {0, qn::PolicyOp::kSetQos, qn::kQosUtility});
+  check(qn::effective_nice_delta(swap) == -7 && qn::effective_nice_delta(hidden) == qn::kNiceBackground &&
+            qn::effective_nice_delta(shown) == -7 && qn::effective_nice_delta(low) == qn::kNiceUtility &&
+            qn::target_nice(0, -3, qn::effective_nice_delta(swap)) == -3 &&
+            qn::effective_nice_delta(qn::pack_state(qn::kQosUserInteractive, false, false)) == -4,
+        "swap producer respects background, utility, host limits and fresh worker QoS");
   for (bool app : {false, true}) {
     const auto priority = qn::main_priority(app);
     const auto decoded = qn::decode_pthread_priority(priority);

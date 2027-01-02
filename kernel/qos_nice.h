@@ -20,6 +20,7 @@ enum : uint32_t {
   kPthreadStartQosMask = 0x00ffffffu, kPthreadStartPolicyShift = 16,
   kPthreadStartPolicyMask = 0xffu, kPthreadStartImportanceMask = 0xffffu,
   kStateQosMask = 0x7u, kStateRealtimeBit = 0x10u, kStateBackgroundBit = 0x20u,
+  kStateCompositorBit = 0x40u,  // host scheduling only, cleared on each new work item
   kStateImportanceShift = 8, kStateImportanceMask = 0xff00u,
   kPolicyStandard = 1, kPolicyTimeConstraint = 2, kPolicyPrecedence = 3, kPolicyAffinity = 4,
   kPolicyBackground = 5, kPolicyLatencyQos = 7, kPolicyThroughputQos = 8, kPolicyQos = 9,
@@ -113,9 +114,10 @@ constexpr uint32_t with_importance(uint32_t st, int32_t importance) {
 }
 constexpr int effective_nice_delta(uint32_t st) {
   if (st & kStateBackgroundBit) return kNiceBackground;
-  if (st & kStateRealtimeBit) return kNiceRealtime;
   const uint32_t qos = st & kStateQosMask;
-  return qos ? nice_for_qos(qos) : nice_for_importance(unpack_importance(st));
+  const int delta = (st & kStateRealtimeBit) ? kNiceRealtime
+                    : qos ? nice_for_qos(qos) : nice_for_importance(unpack_importance(st));
+  return (st & kStateCompositorBit) && delta <= kNiceDefault ? kGuestNiceFloor : delta;
 }
 constexpr uint32_t apply_policy_state(uint32_t st, PolicyAction act) {
   switch (act.op) {

@@ -81,6 +81,8 @@ void qos_nice_background(bool background);
 // usable: a helper thread started by a background or boosted guest thread does not keep that
 // thread's niceness. The new thread resets itself, so its creator's is never touched.
 inline void (*g_nice_reset_new_thread)() = nullptr;
+// Optional on hosts lacking frame hints. Only the thread delivering SwapEnd calls it.
+inline void (*g_nice_compositor)() = nullptr;
 void qos_nice_set_self(qos_nice::SetSelfAction act);
 bool qos_nice_apply_policy(uint32_t port, qos_nice::PolicyAction act);
 

@@ -15,6 +15,7 @@
 #include <new>
 #include <cerrno>
 #include <climits>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 
@@ -43,6 +44,7 @@ int g_base_nice = 0, g_min_nice = 0;  // startup niceness and RLIMIT_NICE floor
 bool g_nice_usable = false;
 thread_local int32_t t_nice = INT32_MIN;  // fallback cache when running without ThreadHost
 thread_local uint32_t t_qos_state = 0;
+thread_local bool t_compositor = false;
 
 int32_t self_tid() { return static_cast<int32_t>(syscall(SYS_gettid)); }
 
@@ -85,6 +87,7 @@ void update_thread_nice(ThreadHost* th, int32_t tid, Fn&& mutate) {
 }
 
 void qos_nice_reset_state(uint32_t state) {
+  t_compositor = false;
   update_thread_nice(self_thread(), self_tid(), [state](uint32_t) { return state; });
 }
 
@@ -106,12 +109,23 @@ void qos_nice_init() {
   g_min_nice = min_nice;
   g_nice_usable = g_qos_nice && min_nice <= base;
   if (g_nice_usable) g_nice_reset_new_thread = [] { qos_nice_reset_self(); };
+  const char* compositor = getenv("IDROID_COMPOSITOR_QOS");
+  if (g_nice_usable && compositor && !strcmp(compositor, "1")) {
+    g_nice_compositor = [] {
+      if (t_compositor) return;
+      t_compositor = true;
+      update_thread_nice(self_thread(), self_tid(), [](uint32_t st) { return st | qos_nice::kStateCompositorBit; });
+    };
+    logf("ikernel: compositor QoS enabled (foreground swap target nice %d)",
+         qos_nice::target_nice(base, min_nice, qos_nice::kGuestNiceFloor));
+  }
   if (g_qos_nice && min_nice > base)
     logf("ikernel: QoS niceness off: RLIMIT_NICE %ld would not let a thread back to nice %d",
          static_cast<long>(rl.rlim_cur), base);
 }
 
 void qos_nice_reset_self(uint32_t initial_qos) {
+  t_compositor = false;
   t_nice = INT32_MIN;
   t_qos_state = qos_nice::pack_state(initial_qos, false, false);
   ThreadHost* th = self_thread();

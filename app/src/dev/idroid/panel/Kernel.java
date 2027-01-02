@@ -455,6 +455,11 @@ final class Kernel {
             LogShare.beforeBoot(home);
             Pin.wrap(cmd);  // S20: keep ikernel and its guests off the M5 cores (#1961)
             ProcessBuilder builder = new ProcessBuilder(cmd);
+            // The MRO-W00 power HAL reports no frame hint sessions. Prioritize only
+            // macOS's actual swap producers under the kernel's existing nice policy.
+            if (device == Device.MAC && !cpuDisplay && !safe && program.isEmpty()
+                    && "MRO-W00".equals(Build.MODEL) && "HWMRO".equals(Build.DEVICE))
+                builder.environment().put("IDROID_COMPOSITOR_QOS", "1");
             String hole = device.iphone() && (display != null || !PhoneDisplay.panel(extra))
                     ? Device.cameraHole(c, display) : null;
             if (hole != null) builder.environment().put("IDROID_CAMERA_HOLE", hole);

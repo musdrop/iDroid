@@ -62,6 +62,7 @@
 #include "scaler.h"
 #include "shm.h"
 #include "signals.h"
+#include "threads.h"
 #include "trap.h"
 #include "vm.h"
 #include "wifi.h"
@@ -8176,6 +8177,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           oscal[0] = ++swap_id;
           home_cores::end();
         } else if (selector == 5 && inband.size() >= (identity::tv() ? 0xecu : 0xacu)) {  // SwapEnd(swap state)
+          // The host hint is per thread, but a workqueue thread can start a new item.
+          if (threads::g_nice_compositor) threads::g_nice_compositor();
           // The thread that gives the swaps renders the compositor's frames: the GPU's host
           // puts it under the frame's performance hint (gpu.h), once.
           static thread_local bool frame_thread = false;
