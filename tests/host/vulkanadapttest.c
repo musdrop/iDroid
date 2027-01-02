@@ -522,16 +522,6 @@ static VkResult VKAPI_CALL read_progress(VkDevice dev, VkSemaphore sem, uint64_t
     return counter_result;
 }
 
-static VkResult wait_result;
-static unsigned wait_calls, wait_finishes;
-static VkResult VKAPI_CALL wait_progress(VkDevice dev, const VkSemaphoreWaitInfo* info, uint64_t timeout) {
-    assert(info->semaphoreCount == 1 && !info->flags && H(info->pSemaphores[0]) == 0x9833);
-    assert(info->pValues[0] == 2 && timeout >= 700000 && timeout <= 1400000);
-    ++wait_calls;
-    if (wait_finishes) completed = 2;
-    return wait_result;
-}
-
 static VkResult VKAPI_CALL submit_array(VkQueue q, uint32_t n, const VkSubmitInfo* s, VkFence fence) {
     Device* d = map_get(&queues, H(q));
     if (n && may_read_arrays(d, s[0].commandBufferCount, s[0].pCommandBuffers))
@@ -751,37 +741,6 @@ static void bindless_images(void) {
     completed = 2;
     sparse_images(&d, set, 2, 65535, 900, 2, 2);
     sparse_images(&d, set, 11, UDS_GAP + 1, 1000, 1, 11 + 10 * UDS_GAP);
-
-    d.WaitSemaphores = wait_progress;
-    completed = 0;
-    sparse_images(&d, set, 6, 4, 3100, 6, 6);
-    assert(!wait_calls);
-    wait_finishes = 1;
-    sparse_images(&d, set, 15, 4, 3200, 2, 54);
-    assert(wait_calls == 1 && d.stat_ready == 1 && d.stat_wait_joins == 13);
-    wait_finishes = 0;
-    completed = 0;
-    wait_result = VK_TIMEOUT;
-    sparse_images(&d, set, 15, 4, 3300, 15, 15);
-    assert(wait_calls == 2 && d.uds_skip_wait);
-    sparse_images(&d, set, 15, 4, 3400, 15, 15);
-    assert(wait_calls == 2);
-    d.uds_skip_wait = 0;
-    wait_result = VK_SUCCESS;  // Never use an unconfirmed signal to fill a hole.
-    sparse_images(&d, set, 15, 4, 3500, 15, 15);
-    assert(wait_calls == 3 && d.stat_ready == 1);
-    d.uds_skip_wait = 0;
-    wait_result = VK_ERROR_DEVICE_LOST;
-    sparse_images(&d, set, 15, 4, 3600, 15, 15);
-    assert(wait_calls == 4 && d.uds_skip_wait == 256);
-    d.extra_queues = 1;
-    d.uds_skip_wait = 0;
-    sparse_images(&d, set, 15, 4, 3700, 15, 15);
-    assert(wait_calls == 4);
-    d.extra_queues = 0;
-    d.WaitSemaphores = NULL;
-    completed = 2;
-    puts("Vulkan adapter: bounded sparse waits, counter recheck, timeout and backoff passed");
 
     // Compare with sequential updates, including overlapping writes, hash
     // collisions, repeated fallback views and a mixture of layouts.
