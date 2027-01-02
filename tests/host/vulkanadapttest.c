@@ -190,6 +190,10 @@ static VkResult VKAPI_CALL make_pass(VkDevice dev, const VkRenderPassCreateInfo2
     return make_result;
 }
 
+static void VKAPI_CALL drop_pass(VkDevice dev, VkRenderPass pass, const VkAllocationCallbacks* a) {
+    assert(H(pass) == 1);
+}
+
 static VkResult VKAPI_CALL make_framebuffer(VkDevice dev, const VkFramebufferCreateInfo* info,
                                             const VkAllocationCallbacks* alloc, VkFramebuffer* out) {
     *out = (VkFramebuffer)(uintptr_t)1;
@@ -1762,6 +1766,34 @@ int main(void) {
         puts("Vulkan adapter: concurrent prewarm during cache export passed");
 
         DestroyPipeline(md.handle, pipe, NULL);
+        md.CreateRenderPass2 = make_pass;
+        md.DestroyRenderPass = drop_pass;
+        make_result = VK_SUCCESS;
+        VkAttachmentDescription2 attachment = {.format = VK_FORMAT_D32_SFLOAT};
+        VkAttachmentReference2 ref = {.attachment = VK_ATTACHMENT_UNUSED};
+        VkSubpassDescription2 subs[2] = {{0}, {.pDepthStencilAttachment = &ref}};
+        VkRenderPassCreateInfo2 rp = {.subpassCount = 2, .pSubpasses = subs,
+                                      .attachmentCount = 1, .pAttachments = &attachment};
+        dyn_info.dynamicStateCount = 8;
+        gpci.subpass = 1;
+        for (int has_depth = 0; has_depth <= 1; ++has_depth) {
+            if (has_depth) ref.attachment = 0;
+            assert(CreateRenderPass2(md.handle, &rp, NULL, &gpci.renderPass) == VK_SUCCESS);
+            assert(CreateGraphicsPipelines(md.handle, caller_cache, 1, &gpci, NULL, &pipe) == VK_SUCCESS);
+            p = map_get(&pipes, H(pipe));
+            draw = (State){.front = VK_FRONT_FACE_CLOCKWISE};
+            VkPipeline plain = variant(p, &draw);
+            draw.depth_test = draw.depth_write = 1;
+            draw.depth_compare = VK_COMPARE_OP_LESS;
+            assert((variant(p, &draw) != plain) == has_depth);
+            draw.cull = VK_CULL_MODE_BACK_BIT;
+            assert(variant(p, &draw) != plain);
+            DestroyPipeline(md.handle, pipe, NULL);
+            DestroyRenderPass(md.handle, gpci.renderPass, NULL);
+            assert(!atomic_load(&md.color_passes[hash64(H(gpci.renderPass)) & 255]));
+        }
+        assert(md.stat_color_pipes == 1);
+        puts("Vulkan adapter: color-only variants, depth attachment and pass handle reuse passed");
         map_take(&devices, H(md.handle));
         pthread_mutex_destroy(&md.pipe_export_lock);
         pthread_rwlock_destroy(&md.pipe_cache_rwlock);

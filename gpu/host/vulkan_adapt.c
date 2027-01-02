@@ -370,6 +370,7 @@ typedef struct Device {
     pthread_mutex_t lock;
     Map passes;  // key hash -> RenderPassEntry list
     struct PassEntry* pass_buckets[PASS_BUCKETS];
+    _Atomic uint64_t color_passes[256];  // full handles, collisions just evict the optimization
     FbEntry* fb_buckets[FB_CACHE_BUCKETS];
     uint32_t fb_count;
     int workgroup_zero;  // VK_KHR_zero_initialize_workgroup_memory enabled on the driver
@@ -398,6 +399,8 @@ typedef struct Device {
     _Atomic uint64_t stat_no_shader, stat_uds_unknown, stat_uds_retries, stat_uds_recovered;
     _Atomic uint64_t stat_uds_extra_checks, stat_uds_late_recovered;
     _Atomic uint64_t stat_draw_compile_ns, stat_draw_compile_max_ns;
+    _Atomic uint64_t stat_color_pipes, stat_variant_wait_max_ns, stat_driver_max_ns;
+    _Atomic unsigned slow_compiles[2];
     _Atomic uint64_t stat_submits, stat_submit_ns, stat_submit_max_ns;
     _Atomic uint64_t stat_variants, stat_prewarms, stat_variant_ns, stat_variant_max_ns;
     _Atomic uint64_t stat_fb_hits, stat_fb_misses;
@@ -1110,17 +1113,23 @@ static void maybe_log_stats(Device* d, uint64_t now) {
     uint64_t recovered = atomic_exchange_explicit(&d->stat_uds_recovered, 0, memory_order_relaxed);
     uint64_t extra = atomic_exchange_explicit(&d->stat_uds_extra_checks, 0, memory_order_relaxed);
     uint64_t late = atomic_exchange_explicit(&d->stat_uds_late_recovered, 0, memory_order_relaxed);
+    uint64_t colors = atomic_exchange_explicit(&d->stat_color_pipes, 0, memory_order_relaxed);
+    uint64_t wait = atomic_exchange_explicit(&d->stat_variant_wait_max_ns, 0, memory_order_relaxed);
+    uint64_t driver = atomic_exchange_explicit(&d->stat_driver_max_ns, 0, memory_order_relaxed);
+    for (unsigned i = 0; i < 2; ++i) atomic_store_explicit(&d->slow_compiles[i], 0, memory_order_relaxed);
     say("60s stats: uds=%llu flushes/%llu writes (%.1f ms), submit=%llu (%.1f ms, max %.1f ms), "
         "variants=%llu (prewarm=%llu, %.1f ms, max %.1f ms), fb_cache=%llu hits/%llu misses, "
         "uds_skipped=%llu joined=%llu busy=%llu max=%.1f ms, draw_compile=%.1f ms max=%.1f ms, "
-        "no_shader=%llu unknown=%llu retry=%llu recovered=%llu extra_checks=%llu late_recovered=%llu",
+        "no_shader=%llu unknown=%llu retry=%llu recovered=%llu extra_checks=%llu late_recovered=%llu "
+        "color_pipes=%llu variant_wait_max=%.1fms driver_compile_max=%.1fms",
         (unsigned long long)uf, (unsigned long long)uw, (double)un / 1e6,
         (unsigned long long)sc, (double)sn / 1e6, (double)sm / 1e6,
         (unsigned long long)vc, (unsigned long long)vp, (double)vn / 1e6, (double)vm / 1e6,
         (unsigned long long)fh, (unsigned long long)fm, (unsigned long long)skip,
         (unsigned long long)join, (unsigned long long)busy, peak / 1e6, draw / 1e6, worst / 1e6,
         (unsigned long long)bypass, (unsigned long long)unknown, (unsigned long long)retries,
-        (unsigned long long)recovered, (unsigned long long)extra, (unsigned long long)late);
+        (unsigned long long)recovered, (unsigned long long)extra, (unsigned long long)late,
+        (unsigned long long)colors, wait / 1e6, driver / 1e6);
 }
 
 static VkResult VKAPI_CALL CreateSemaphore(VkDevice dev, const VkSemaphoreCreateInfo* info,
@@ -1562,12 +1571,29 @@ static VkResult VKAPI_CALL CreateRenderPass2(VkDevice dev, const VkRenderPassCre
     }
     c.pDependencies = dp;
     VkResult r = d->CreateRenderPass2(dev, &c, a, out);
+    if (r == VK_SUCCESS && d->coalesce_uds && *out) {
+        int color_only = info->subpassCount != 0;
+        for (uint32_t i = 0; i < info->subpassCount; ++i) {
+            const VkAttachmentReference2* ds = sp[i].pDepthStencilAttachment;
+            if (ds && ds->attachment != VK_ATTACHMENT_UNUSED) color_only = 0;
+        }
+        atomic_store(&d->color_passes[hash64(H(*out)) & 255], color_only ? H(*out) : 0);
+    }
     for (uint32_t i = 0; i < info->subpassCount; i++) free(refs[i]);
     free(refs);
     free(sp);
     free(at);
     free(dp);
     return r;
+}
+
+static void VKAPI_CALL DestroyRenderPass(VkDevice dev, VkRenderPass pass, const VkAllocationCallbacks* a) {
+    Device* d = device_of(dev);
+    if (d->coalesce_uds && pass) {
+        uint64_t expected = H(pass);
+        atomic_compare_exchange_strong(&d->color_passes[hash64(expected) & 255], &expected, 0);
+    }
+    d->DestroyRenderPass(dev, pass, a);
 }
 
 // The key a render pass of dynamic rendering is kept by: its attachment descriptions and how the
@@ -2259,7 +2285,10 @@ static VkPipeline variant_compile(Pipe* p, const State* s, int prewarm) {
     Variant* head = atomic_load_explicit(&p->variants, memory_order_acquire);
     for (Variant* v = head; v; v = v->next)
         if (!memcmp(&v->key, &key, sizeof key)) return v->pipeline;
+    Device* dev = p->device;
+    const uint64_t miss = dev->coalesce_uds ? adapt_now_ns() : 0;
     pthread_mutex_lock(&p->lock);
+    if (miss) atomic_max_u64(&dev->stat_variant_wait_max_ns, adapt_now_ns() - miss);
     // Another recorder may have compiled the same state while we waited.
     Variant* current = atomic_load_explicit(&p->variants, memory_order_relaxed);
     for (Variant* v = current; v != head; v = v->next)
@@ -2310,14 +2339,16 @@ static VkPipeline variant_compile(Pipe* p, const State* s, int prewarm) {
         info.pViewportState = &vs;
     }
     VkPipeline out = VK_NULL_HANDLE;
-    Device* dev = p->device;
     uint64_t t0 = dev->coalesce_uds ? adapt_now_ns() : 0;
     // Use the device's own pipeline cache (not the caller's, which may be destroyed early).
     if (dev->pipe_cache_lock_init) pthread_rwlock_rdlock(&dev->pipe_cache_rwlock);
+    const uint64_t started = t0 ? adapt_now_ns() : 0;
     VkResult r = dev->CreateGraphicsPipelines(dev->handle, dev->pipe_cache, 1, &info, NULL, &out);
     if (dev->pipe_cache_lock_init) pthread_rwlock_unlock(&dev->pipe_cache_rwlock);
+    const uint64_t ended = t0 ? adapt_now_ns() : 0;
     if (t0) {
-        uint64_t dt = adapt_now_ns() - t0;
+        uint64_t dt = ended - t0;
+        atomic_max_u64(&dev->stat_driver_max_ns, ended - started);
         atomic_fetch_add_explicit(&dev->stat_variants, 1, memory_order_relaxed);
         if (prewarm && r == VK_SUCCESS)
             atomic_fetch_add_explicit(&dev->stat_prewarms, 1, memory_order_relaxed);
@@ -2340,6 +2371,14 @@ static VkPipeline variant_compile(Pipe* p, const State* s, int prewarm) {
         atomic_store_explicit(&p->variants, v, memory_order_release);
     }
     pthread_mutex_unlock(&p->lock);
+    // Log after publication. Keep separate quotas so startup prewarms cannot
+    // hide a later stall on a draw. Never log shader data or identifiers.
+    if (miss && ended - miss >= 100000000ull &&
+        atomic_fetch_add_explicit(&dev->slow_compiles[!!prewarm], 1, memory_order_relaxed) < 4)
+        say("slow %s end_ms=%llu variant_ms=%.1f cache_ms=%.1f driver_ms=%.1f topology=%u depth=%u stencil=%u",
+            prewarm ? "prewarm" : "draw", (unsigned long long)(ended / 1000000),
+            (t0 - miss) / 1e6, (started - t0) / 1e6, (ended - started) / 1e6,
+            key.topology, key.depth_test, key.stencil_test);
     return out;
 }
 
@@ -2495,6 +2534,7 @@ static VkResult VKAPI_CALL CreateGraphicsPipelines(VkDevice dev, VkPipelineCache
             // Made now: nothing of it waits for a draw.
             VkResult r = d->CreateGraphicsPipelines(dev, cache, 1, &p->info, alloc, &out[i]);
             arena_free(p->arena);
+            pthread_mutex_destroy(&p->lock);
             free(p);
             if (r != VK_SUCCESS) {
                 out[i] = VK_NULL_HANDLE;
@@ -2503,8 +2543,18 @@ static VkResult VKAPI_CALL CreateGraphicsPipelines(VkDevice dev, VkPipelineCache
             continue;
         }
         int synth_ds = 0;
-        if (!p->info.pDepthStencilState && (dyn & (D_DEPTH_TEST | D_DEPTH_WRITE | D_DEPTH_COMPARE |
-                                                   D_STENCIL_TEST | D_STENCIL_OP))) {
+        // No depth or stencil attachment in any subpass: the tests and writes
+        // have no effect. Keep the dynamic state in the command for later
+        // pipelines, but never compile a new color-only variant just for it.
+        const uint32_t ds_bits = D_DEPTH_TEST | D_DEPTH_WRITE | D_DEPTH_COMPARE | D_STENCIL_TEST | D_STENCIL_OP;
+        if (d->coalesce_uds && (dyn & ds_bits) &&
+            (rendering ? !rendering->depthAttachmentFormat && !rendering->stencilAttachmentFormat
+                       : pass && atomic_load(&d->color_passes[hash64(H(pass)) & 255]) == H(pass))) {
+            p->dynamic &= ~ds_bits;
+            p->info.pDepthStencilState = NULL;
+            atomic_fetch_add_explicit(&d->stat_color_pipes, 1, memory_order_relaxed);
+        }
+        if (!p->info.pDepthStencilState && (p->dynamic & ds_bits)) {
             VkPipelineDepthStencilStateCreateInfo* z = arena_alloc(&p->arena, sizeof *z);
             z->sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
             z->maxDepthBounds = 1.0f;
@@ -4670,7 +4720,7 @@ static const Entry device_entries[] = {
     E(CmdCopyImage), E(CmdBlitImage), E(CmdCopyBufferToImage), E(CmdCopyImageToBuffer),
     E(CmdClearColorImage), E(CmdClearDepthStencilImage), E(CmdResolveImage),
     E(UpdateDescriptorSets), E(CreateImage), E(DestroyImage), E(CreateImageView),
-    E(DestroyImageView), E(CreateRenderPass2),
+    E(DestroyImageView), E(CreateRenderPass2), E(DestroyRenderPass),
     E(CmdBeginRendering), {"vkCmdBeginRenderingKHR", (PFN_vkVoidFunction)CmdBeginRendering},
     E(CmdEndRendering), {"vkCmdEndRenderingKHR", (PFN_vkVoidFunction)CmdEndRendering},
     E(AllocateCommandBuffers), E(FreeCommandBuffers), E(BeginCommandBuffer), E(EndCommandBuffer),
