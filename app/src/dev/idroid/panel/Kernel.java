@@ -81,6 +81,10 @@ final class Kernel {
 
     private Kernel() { }
 
+    static boolean isMroMac(Device device) {
+        return device == Device.MAC && "MRO-W00".equals(Build.MODEL) && "HWMRO".equals(Build.DEVICE);
+    }
+
     /** The directory of the device the app is now (Device): files/ for the phone. */
     static File home(Context c) {
         return Device.current(c).home(c);
@@ -455,10 +459,9 @@ final class Kernel {
             LogShare.beforeBoot(home);
             Pin.wrap(cmd);  // S20: keep ikernel and its guests off the M5 cores (#1961)
             ProcessBuilder builder = new ProcessBuilder(cmd);
-            // The MRO-W00 power HAL reports no frame hint sessions. Prioritize only
-            // macOS's actual swap producers under the kernel's existing nice policy.
-            if (device == Device.MAC && !cpuDisplay && !safe && program.isEmpty()
-                    && "MRO-W00".equals(Build.MODEL) && "HWMRO".equals(Build.DEVICE))
+            // The MRO-W00 power HAL reports no frame hint sessions. Use the kernel's
+            // desktop input, frame pacing and scheduling policy on normal GPU boots.
+            if (isMroMac(device) && !cpuDisplay && !safe && program.isEmpty())
                 builder.environment().put("IDROID_COMPOSITOR_QOS", "1");
             String hole = device.iphone() && (display != null || !PhoneDisplay.panel(extra))
                     ? Device.cameraHole(c, display) : null;

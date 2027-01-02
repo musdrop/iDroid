@@ -45,6 +45,7 @@
 #include "proc.h"
 #include "shm.h"
 #include "swap_warm.h"
+#include "threads.h"
 #include "torch.h"
 #include "wifi.h"
 
@@ -224,7 +225,7 @@ void* touch_main(void* arg) {
   // Keep the shared pointer state and delivery to the sink ordered across
   // readers. The sink may call back into the panel, so don't use g_lock.
   static std::mutex input_lock;
-  static PointerPacer pointer(g_refresh_hz);
+  static PointerPacer pointer(g_refresh_hz, threads::g_nice_compositor != nullptr);
   PointerPacer::Source source;
   const bool mac = identity::mac();
   auto emit = [](const Input& event) {

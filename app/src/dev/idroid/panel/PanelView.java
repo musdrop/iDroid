@@ -455,6 +455,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        // Hover and wheel input can arrive without a DOWN. Let the Mac's pointer
+        // pacer do the batching once, with the original sample timestamps.
+        if (mac && Build.VERSION.SDK_INT >= 30 && Kernel.isMroMac(Device.MAC))
+            requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER);
         if (phoneDisplayPrefs != null) {
             phoneDisplayPrefs.registerOnSharedPreferenceChangeListener(phoneDisplayChanged);
             refreshPixelPerfect(phoneDisplayPrefs);

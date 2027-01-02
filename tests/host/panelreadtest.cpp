@@ -117,6 +117,41 @@ static bool pointer_samples() {
   return true;
 }
 
+static bool desktop_motion() {
+  for (int hz : {60, 90, 120}) {
+    PointerPacer pacer(hz, true);
+    PointerPacer::Source source;
+    std::vector<uint64_t> sent;
+    auto emit = [&](const Input& in) { sent.push_back(in.time_ns); };
+    auto send = [&](Input::Kind kind, uint64_t us, uint32_t buttons, uint32_t phase) {
+      Input in{};
+      in.kind = kind;
+      in.a = buttons;
+      in.b = phase;
+      in.time_ns = us * 1000;
+      pacer.submit(source, in, us, emit, us - 50);
+    };
+    const uint64_t period = 1000000 / hz;
+    send(Input::kPointer, 10000, 0, 1);
+    send(Input::kPointer, 11000, 0, 1);
+    if (pacer.deadline(0) != 10950 + period / 2) return false;  // hover aligns to the cursor
+    send(Input::kPointer, 12000, 1, 1);
+    send(Input::kPointer, 13000, 1, 1);
+    send(Input::kPointer, 14000, 1, 1);
+    send(Input::kPointer, 15000, 1, 1);
+    if (pacer.deadline(0) != 13000 + period / 2 || sent.size() != 4) return false;
+    send(Input::kPointer, 16000, 0, 1);
+    send(Input::kTrackpad, 17000, 0, 0);
+    send(Input::kTrackpad, 18000, 0, 1);
+    send(Input::kTrackpad, 19000, 0, 1);
+    if (pacer.deadline(0) != 18000 + period / 2) return false;
+    send(Input::kWheel, 20000, 0, 0);
+    if (pacer.deadline(0) || sent.size() != 11) return false;
+    for (size_t i = 0; i < sent.size(); ++i) if (sent[i] != (10 + i) * 1000000) return false;
+  }
+  return true;
+}
+
 static bool shared_pointer() {
   PointerPacer pacer(30);
   PointerPacer::Source first, second;
@@ -164,7 +199,7 @@ static bool shared_pointer() {
 }
 
 int main() {
-  if (!pointer_samples() || !shared_pointer()) return 1;
+  if (!pointer_samples() || !desktop_motion() || !shared_pointer()) return 1;
   std::vector<uint8_t> stream;
   std::vector<size_t> sizes;
   // Each record's length as the panel writes it, not as the reader computes it.

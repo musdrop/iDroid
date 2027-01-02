@@ -13,7 +13,9 @@ namespace idroid::hostlink {
 // timestamps. Flush before any transition, scroll, other input or disconnect.
 class PointerPacer {
  public:
-  explicit PointerPacer(int hz) : period_(1'000'000 / (hz > 0 ? hz : 60)) {}
+  explicit PointerPacer(int hz, bool fast_drag = false)
+      : refresh_(1'000'000 / (hz > 0 ? hz : 60)),
+        drag_(fast_drag && refresh_ >= 8332 ? refresh_ / 2 : refresh_), period_(refresh_) {}
 
   struct Source {
     bool active = false;
@@ -63,12 +65,17 @@ class PointerPacer {
       emit(in);
       return;
     }
-    if (pad != pad_) {
+    // Drag and single-finger pad motion can miss a beat if held for a full
+    // refresh. Keep every point but allow two wakes per refresh up to 240 Hz.
+    // Hover still wakes multiple apps, so keep its original rate and alignment.
+    const uint64_t interval = hover ? refresh_ : drag_;
+    if (pad != pad_ || interval != period_) {
       flush(emit);
       next_ = 0;
       pad_ = pad;
+      period_ = interval;
     }
-    if (move && tick) align(now, tick);
+    if (move && tick && period_ == refresh_) align(now, tick);
     // A small margin absorbs wakeup jitter at the panel's own rate. Anchor
     // to the previous deadline so it doesn't shorten successive intervals.
     if (now + period_ / 8 < next_) {
@@ -117,7 +124,7 @@ class PointerPacer {
   }
 
   static constexpr unsigned kCapacity = 8;
-  uint64_t period_, next_ = 0;
+  uint64_t refresh_, drag_, period_, next_ = 0;
   uint64_t last_ = 0, previous_ = 0;
   unsigned misses_ = 0;
   bool aligned_ = false;
