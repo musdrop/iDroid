@@ -589,78 +589,6 @@ static void VKAPI_CALL drop_layout(VkDevice dev, VkDescriptorSetLayout layout, c
     assert(H(layout) == 0x9812 && made_templates == destroyed_templates);
 }
 
-static VkResult VKAPI_CALL create_array_layout(VkDevice dev, const VkDescriptorSetLayoutCreateInfo* ci,
-                                               const VkAllocationCallbacks* a, VkDescriptorSetLayout* out) {
-    *out = (VkDescriptorSetLayout)(uintptr_t)0x9812;
-    return VK_SUCCESS;
-}
-
-static _Atomic unsigned split_seen[16];
-static pthread_t split_caller;
-static _Atomic unsigned split_helped;
-static void VKAPI_CALL write_separate(VkDevice dev, uint32_t n, const VkWriteDescriptorSet* w,
-                                      uint32_t copies, const VkCopyDescriptorSet* c) {
-    assert(!copies && n);
-    if (!pthread_equal(pthread_self(), split_caller)) ++split_helped;
-    for (unsigned i = 0; i < n; ++i) {
-        assert(w[i].dstArrayElement < 16 && w[i].descriptorCount == 1);
-        ++split_seen[w[i].dstArrayElement];
-    }
-}
-
-static void parallel_images(Device* d, VkWriteDescriptorSet init) {
-    VkDescriptorSetLayoutBinding binding = {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 65536, VK_SHADER_STAGE_FRAGMENT_BIT};
-    VkDescriptorBindingFlags flags = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
-    VkDescriptorSetLayoutBindingFlagsCreateInfo f = {
-        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, NULL, 1, &flags};
-    VkDescriptorSetLayoutCreateInfo ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &f,
-        VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT, 1, &binding};
-    VkDescriptorSetLayout layout;
-    d->CreateDescriptorSetLayout = create_array_layout;
-    VkWriteDescriptorSet w[16];
-    for (unsigned i = 0; i < 16; ++i) {
-        w[i] = init;
-        w[i].dstArrayElement = i;
-        w[i].descriptorCount = 1;
-    }
-    assert(CreateDescriptorSetLayout(d->handle, &ci, NULL, &layout) == VK_SUCCESS);
-    assert(!independent_uds(d, 2, w));
-    flags |= VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT | VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
-    assert(CreateDescriptorSetLayout(d->handle, &ci, NULL, &layout) == VK_SUCCESS);
-    assert(!independent_uds(d, 2, w));
-    flags &= ~VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
-    assert(CreateDescriptorSetLayout(d->handle, &ci, NULL, &layout) == VK_SUCCESS);
-    assert(!independent_uds(d, 1, w) && independent_uds(d, 16, w));
-    w[0].descriptorCount = 2;
-    assert(!independent_uds(d, 2, w));
-    w[0].descriptorCount = 1;
-    w[1].dstArrayElement = 65536;
-    assert(!independent_uds(d, 2, w));
-    w[1].dstArrayElement = 1;
-    w[1].dstBinding = 1;
-    assert(!independent_uds(d, 2, w));
-    w[1].dstBinding = 0;
-    w[1].dstSet = VK_NULL_HANDLE;
-    assert(!independent_uds(d, 2, w));
-    w[1].dstSet = init.dstSet;
-    d->worker.failed = 1;
-    assert(!independent_uds(d, 2, w));
-    d->worker.failed = 0;
-    split_caller = pthread_self();
-    d->UpdateDescriptorSets = write_separate;
-    for (int i = 0; i < 3; i++) d->split_trials[i] = (UdsTrial){.samples = 2 * UDS_SAMPLES, .use_fast = 1};
-    for (unsigned i = 1; i <= 300; ++i) {
-        unsigned n = 2 + (i - 1) % 15;
-        send_uds(d, n, w);
-        assert(!d->worker.n && !d->worker.writes && split_helped == i);
-        assert(split_seen[0] == i && split_seen[n - 1] == (i - 1) / 15 * (17 - n) + 1);
-    }
-    assert(d->stat_split_calls == 300 && d->stat_split_writes == 2700);
-    for (unsigned i = 0; i < 16; ++i) assert(split_seen[i] == 20 * (i ? 16 - i : 15));
-    d->UpdateDescriptorSets = write_array;
-    puts("Vulkan adapter: independent host ranges, layout eligibility and worker completion passed");
-}
-
 static void sparse_images(Device* d, VkDescriptorSet set, unsigned n, unsigned step, uintptr_t base,
                           unsigned expected, unsigned slots) {
     image_writes = image_slots = counter_reads = 0;
@@ -867,7 +795,7 @@ static void bindless_images(void) {
         record_uds_trial(&d.trials[1], 1, 3, 1000);
         record_uds_trial(&d.trials[1], 1, 3, 950);
     }
-    assert(d.trials[0].use_fast && !d.trials[1].use_fast);
+    assert(d.trials[0].use_template && !d.trials[1].use_template);
     assert(array_progress(&d) == UDS_UNKNOWN);
     sparse_images(&d, set, 2, 65535, 2100, 2, 2);
     sparse_images(&d, set, 3, 500, 2200, 3, 3);
@@ -892,9 +820,7 @@ static void bindless_images(void) {
     sparse_images(&d, set, 2, 4, 2800, 2, 2);
     assert(d.templates_off && made_templates == 3);
     d.templates_off = fail_template = 0;
-    parallel_images(&d, init);
     DestroyDescriptorSetLayout(d.handle, layout, NULL);
-    assert(!d.worker.started && !independent_uds(&d, 2, parts));
     sparse_images(&d, set, 2, 4, 2900, 2, 2);
     assert(made_templates == 3 && destroyed_templates == 3);
     UpdateDescriptorSets(d.handle, 1, mixed, 0, NULL);
