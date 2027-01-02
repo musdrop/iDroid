@@ -23,6 +23,16 @@ constexpr uint32_t make_pp(uint32_t qos, int relpri = 0, uint32_t flags = 0, uin
 }  // namespace
 
 int main() {
+  const auto main = qn::pack_state(qn::kQosDefault, false, false) | qn::kStateDesktopMainBit;
+  check(qn::effective_nice_delta(main) == 0 && qn::effective_nice_delta(main, true) == -5 &&
+            qn::effective_nice_delta(main | qn::kStateBackgroundBit, true) == 6 &&
+            qn::effective_nice_delta(main | qn::kStateRealtimeBit, true) == -6 &&
+            qn::effective_nice_delta(main | qn::kStateCompositorBit, true) == -7 &&
+            qn::effective_nice_delta(qn::apply_policy_state(main, {0, qn::PolicyOp::kSetQos, qn::kQosUtility}), true) == 2 &&
+            qn::effective_nice_delta(qn::kQosUserInteractive, true) == -5 &&
+            qn::effective_nice_delta(qn::kQosUserInitiated, true) == -2 &&
+            qn::effective_nice_delta(qn::kQosDefault, true) == 0,
+        "desktop main loop and interactive QoS stay behind realtime, swaps and host input");
   const auto swap = qn::pack_state(qn::kQosUserInteractive, false, false) | qn::kStateCompositorBit;
   const auto hidden = qn::apply_policy_state(swap, {0, qn::PolicyOp::kSetBackground, 1});
   const auto shown = qn::apply_policy_state(hidden, {0, qn::PolicyOp::kSetBackground, 0});

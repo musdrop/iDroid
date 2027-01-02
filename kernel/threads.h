@@ -72,7 +72,7 @@ int allow_worker_signals(uint32_t mask);
 // utility +2, background/maintenance/+BG +6. Host display, touch, and audio stay strictly ahead at -8.
 extern bool g_qos_nice;
 void qos_nice_init();
-void qos_nice_reset_self(uint32_t initial_qos = 0);
+void qos_nice_reset_self(uint32_t initial_qos = 0, bool desktop_main = false);
 // The niceness of every thread that runs the program's code again, after start_order::goes_first() changed.
 void qos_nice_apply_again();
 void qos_nice_apply(uint32_t qos);
@@ -81,7 +81,7 @@ void qos_nice_background(bool background);
 // usable: a helper thread started by a background or boosted guest thread does not keep that
 // thread's niceness. The new thread resets itself, so its creator's is never touched.
 inline void (*g_nice_reset_new_thread)() = nullptr;
-// Optional on hosts lacking frame hints. Only the thread delivering SwapEnd calls it.
+// Optional on hosts lacking frame hints. Called by SwapBegin and SwapEnd producers.
 inline void (*g_nice_compositor)() = nullptr;
 void qos_nice_set_self(qos_nice::SetSelfAction act);
 bool qos_nice_apply_policy(uint32_t port, qos_nice::PolicyAction act);

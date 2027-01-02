@@ -8173,6 +8173,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         } else if (selector == 72 && scalars.size() >= 3 && scalars[2] == kFrameInfoType) {  // frame info: on or off
           frame_info_enable(scalars[0] != 0);
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
+          // Cover work before SwapEnd too. The hint expires on worker reuse.
+          if (threads::g_nice_compositor) threads::g_nice_compositor();
           static uint32_t swap_id = 0;
           oscal[0] = ++swap_id;
           home_cores::end();

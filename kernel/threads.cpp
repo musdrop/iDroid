@@ -68,7 +68,7 @@ void apply_nice_tid(int32_t tid, int32_t* cached, int delta) {
 // Of a thread that runs the program's code. The kernel's own helpers keep theirs: nothing
 // would find them again at the end of the start.
 int nice_delta(uint32_t state) {
-  const int delta = qos_nice::effective_nice_delta(state);
+  const int delta = qos_nice::effective_nice_delta(state, g_nice_compositor != nullptr);
   if (start_order::goes_last() && delta < qos_nice::kNiceLast) return qos_nice::kNiceLast;
   return start_order::goes_first() && delta > qos_nice::kNiceUserInteractive ? qos_nice::kNiceUserInteractive : delta;
 }
@@ -77,7 +77,7 @@ template <typename Fn>
 void update_thread_nice(ThreadHost* th, int32_t tid, Fn&& mutate) {
   if (!th) {
     t_qos_state = mutate(t_qos_state);
-    apply_nice_tid(tid, &t_nice, qos_nice::effective_nice_delta(t_qos_state));
+    apply_nice_tid(tid, &t_nice, qos_nice::effective_nice_delta(t_qos_state, g_nice_compositor != nullptr));
     return;
   }
   while (__atomic_exchange_n(&th->nice_lock, 1, __ATOMIC_ACQUIRE) != 0) sched_yield();
@@ -115,6 +115,14 @@ void qos_nice_init() {
       if (t_compositor) return;
       t_compositor = true;
       update_thread_nice(self_thread(), self_tid(), [](uint32_t st) { return st | qos_nice::kStateCompositorBit; });
+      static std::atomic<bool> reported{false};
+      if (!reported.load(std::memory_order_relaxed) && !reported.exchange(true, std::memory_order_relaxed)) {
+        const int saved = errno;
+        errno = 0;
+        const int actual = getpriority(PRIO_PROCESS, 0);
+        if (!errno) logf("ikernel: first swap producer running at nice %d", actual);
+        errno = saved;
+      }
     };
     logf("ikernel: compositor QoS enabled (foreground swap target nice %d)",
          qos_nice::target_nice(base, min_nice, qos_nice::kGuestNiceFloor));
@@ -124,14 +132,15 @@ void qos_nice_init() {
          static_cast<long>(rl.rlim_cur), base);
 }
 
-void qos_nice_reset_self(uint32_t initial_qos) {
+void qos_nice_reset_self(uint32_t initial_qos, bool desktop_main) {
   t_compositor = false;
   t_nice = INT32_MIN;
   t_qos_state = qos_nice::pack_state(initial_qos, false, false);
+  if (desktop_main && g_nice_compositor) t_qos_state |= qos_nice::kStateDesktopMainBit;
   ThreadHost* th = self_thread();
   if (th) { th->qos_policy_state = t_qos_state; th->nice_delta = INT32_MIN; th->nice_lock = 0; }
   apply_nice_tid(self_tid(), th ? &th->nice_delta : &t_nice,
-                 th ? nice_delta(t_qos_state) : qos_nice::effective_nice_delta(t_qos_state));
+                 th ? nice_delta(t_qos_state) : qos_nice::effective_nice_delta(t_qos_state, g_nice_compositor != nullptr));
 }
 
 void qos_nice_apply_again() {

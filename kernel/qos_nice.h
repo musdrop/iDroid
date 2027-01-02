@@ -21,6 +21,7 @@ enum : uint32_t {
   kPthreadStartPolicyMask = 0xffu, kPthreadStartImportanceMask = 0xffffu,
   kStateQosMask = 0x7u, kStateRealtimeBit = 0x10u, kStateBackgroundBit = 0x20u,
   kStateCompositorBit = 0x40u,  // host scheduling only, cleared on each new work item
+  kStateDesktopMainBit = 0x80u,  // WindowServer's main loop, independent of the class libpthread sees
   kStateImportanceShift = 8, kStateImportanceMask = 0xff00u,
   kPolicyStandard = 1, kPolicyTimeConstraint = 2, kPolicyPrecedence = 3, kPolicyAffinity = 4,
   kPolicyBackground = 5, kPolicyLatencyQos = 7, kPolicyThroughputQos = 8, kPolicyQos = 9,
@@ -112,12 +113,15 @@ constexpr uint32_t with_importance(uint32_t st, int32_t importance) {
   const uint32_t imp = static_cast<uint8_t>(static_cast<int8_t>(clamp_importance(importance)));
   return (st & ~kStateImportanceMask) | (imp << kStateImportanceShift);
 }
-constexpr int effective_nice_delta(uint32_t st) {
+constexpr int effective_nice_delta(uint32_t st, bool desktop = false) {
   if (st & kStateBackgroundBit) return kNiceBackground;
   const uint32_t qos = st & kStateQosMask;
   const int delta = (st & kStateRealtimeBit) ? kNiceRealtime
                     : qos ? nice_for_qos(qos) : nice_for_importance(unpack_importance(st));
-  return (st & kStateCompositorBit) && delta <= kNiceDefault ? kGuestNiceFloor : delta;
+  if ((st & kStateCompositorBit) && delta <= kNiceDefault) return kGuestNiceFloor;
+  if (desktop && delta <= kNiceDefault && delta > kNiceHighPriority &&
+      ((st & kStateDesktopMainBit) || qos == kQosUserInteractive)) return kNiceHighPriority;
+  return delta;
 }
 constexpr uint32_t apply_policy_state(uint32_t st, PolicyAction act) {
   switch (act.op) {

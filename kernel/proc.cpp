@@ -1993,7 +1993,10 @@ void write_safe_mode_marker(const char* culprit, bool exact, uint32_t crashes) {
                    __ATOMIC_RELEASE);
   // libpthread learns this class at bsdthread_register and need never set it again.
   // Initialize it only on exec so a later registration cannot replace an explicit policy.
-  threads::qos_nice_reset_self(qos_nice::main_class(spawned_as_app() || is_ui_shell(resolved)));
+  // WindowServer is a daemon. Keep its guest-visible class, and mark just its main
+  // thread for the host while it handles input before the first swap of an item.
+  const bool desktop_main = threads::g_nice_compositor && identity::mac() && is_resume_warm_shell(resolved);
+  threads::qos_nice_reset_self(qos_nice::main_class(spawned_as_app() || is_ui_shell(resolved)), desktop_main);
   start_order::begin(resolved);
 
   uint64_t lo, hi;
