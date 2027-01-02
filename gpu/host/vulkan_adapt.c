@@ -940,7 +940,7 @@ static void mirror_direct(Device* d, const VkWriteDescriptorSet* w) {
         *ptr = NULL;
         return;
     }
-    if (!a && !start && n >= 65536 && n <= 135168) {
+    if (!a && !start && n >= 4096 && n <= 135168) {
         a = calloc(1, sizeof *a + n * sizeof *a->slots);
         if (!a) return;
         *ptr = a;

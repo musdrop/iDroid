@@ -1,0 +1,1257 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: musdrop <musdrop@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 17:40:38 +0800
+Subject: [PATCH] Runtime: import Android AHardwareBuffer BLOB for Shared pool
+
+On aarch64 Android drivers that lack VK_EXT_external_memory_dma_buf or cannot
+open /dev/dma_heap/system under SELinux (such as Huawei Maleoon 910 on
+HarmonyOS), the Shared pool previously fell back to pool: none and software
+copy-in / memcmp (~20.6 GiB memcmp and ~9.67 s synchronous CPU stalls per 60 s
+during native UI animation), even though
+VK_ANDROID_external_memory_android_hardware_buffer is supported.
+
+Enable VK_ANDROID_external_memory_android_hardware_buffer when advertised
+beside VK_EXT_queue_family_foreign on aarch64 Android and add
+SharedDmaBuf::AhbImport as a fallback after coherent Export and DmaHeapImport:
+- Allocate FORMAT_BLOB AHardwareBuffers (CPU_READ_OFTEN | CPU_WRITE_OFTEN |
+  GPU_DATA_BUFFER), duplicate their underlying dma-buf fd via F_DUPFD_CLOEXEC,
+  and import them via VkImportAndroidHardwareBufferInfoANDROID (honoring
+  DEDICATED_ONLY when reported) with BDA support while retaining the
+  AHardwareBuffer reference until free_allocation drops it after vkFreeMemory.
+- Verify bidirectional GPU visibility across both the vkMapMemory and mmap
+  aliases at startup using DMA_BUF_IOCTL_SYNC.
+- Track the backing dma-buf fd in Coherence ranges and maintain cross-process
+  cache coherence via deduplicated DMA_BUF_IOCTL_SYNC (END|RW on flush,
+  END|RW + START|RW on settle), preserving concurrent dirty CPU cache lines
+  in shared slabs while keeping Block::needs_coherence() enabled.
+- Advance RUNTIME_VERSION from 2753 to 2754.
+
+Upstream-Status: Pending
+Signed-off-by: musdrop <musdrop@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/coherence.rs | 154 +++++-
+ crates/metal2vulkan-runtime/src/device.rs    |  17 +
+ crates/metal2vulkan-runtime/src/export.rs    | 537 ++++++++++++++++++-
+ crates/metal2vulkan-runtime/src/memory.rs    | 177 +++++-
+ crates/metal2vulkan/src/cache/mod.rs         |   2 +-
+ 5 files changed, 873 insertions(+), 14 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
+index a92daa25b9d02a3f70ae867fafb495dc07b00b22..af50c62f41f20b65e65dda24662e4a553c70f77d 100644
+--- a/crates/metal2vulkan-runtime/src/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -58,6 +58,9 @@ pub(crate) struct Range {
+     memory: vk::DeviceMemory,
+     start: u64,
+     end: u64,
++    /// Underlying `dma-buf` fd requiring `DMA_BUF_IOCTL_SYNC`, or `-1` for Vulkan flush/invalidate.
++    #[cfg(unix)]
++    dmabuf_sync_fd: libc::c_int,
+     #[cfg(feature = "coherence-trace")]
+     trace: [u64; 3], // original range count, original bytes, atom-aligned bytes
+ }
+@@ -113,6 +116,8 @@ impl Range {
+             memory,
+             start: offset - offset % atom,
+             end: (offset + len).next_multiple_of(atom).min(limit),
++            #[cfg(unix)]
++            dmabuf_sync_fd: -1,
+             #[cfg(feature = "coherence-trace")]
+             trace: [
+                 1,
+@@ -135,13 +140,18 @@ impl Range {
+         }
+         let base = memory.base();
+         let len = len.min(memory.len.saturating_sub(offset));
+-        Range::widened(
++        let mut range = Range::widened(
+             memory.device_memory(),
+             base + offset,
+             len,
+             base + memory.len,
+             atom,
+-        )
++        )?;
++        #[cfg(unix)]
++        {
++            range.dmabuf_sync_fd = memory.dmabuf_sync_fd().unwrap_or(-1);
++        }
++        Some(range)
+     }
+ 
+     fn bytes(self) -> u64 {
+@@ -408,6 +418,24 @@ impl Coherence {
+         // SAFETY: each range is of an allocation the runtime maps whole and keeps while the range
+         // is named (a block a command buffer or upload keeps, a staging region),
+         // its ends at atoms or the allocation's end.
++        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
++        let (failed, nanos) = {
++            let called = host_time();
++            let mut failed = false;
++            if ranges.iter().any(|r| r.dmabuf_sync_fd < 0) {
++                failed |= with_mapped_vk(ranges, |mapped| unsafe {
++                    core.device.flush_mapped_memory_ranges(mapped).is_err()
++                });
++            }
++            for_each_sync_fd(ranges, |fd| {
++                failed |= !crate::export::dmabuf_sync(
++                    fd,
++                    crate::export::DMA_BUF_SYNC_END | crate::export::DMA_BUF_SYNC_RW,
++                );
++            });
++            (failed, host_time().saturating_sub(called))
++        };
++        #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+         let (failed, nanos) = with_mapped(ranges, |mapped| unsafe {
+             let called = host_time();
+             let failed = core.device.flush_mapped_memory_ranges(mapped).is_err();
+@@ -435,6 +463,42 @@ impl Coherence {
+             return;
+         }
+         // SAFETY: as in `flush`.
++        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
++        let [(flushed, flush_nanos), (invalidated, invalidate_nanos)] = {
++            let has_vk = ranges.iter().any(|r| r.dmabuf_sync_fd < 0);
++            let called = host_time();
++            let mut flushed = false;
++            if has_vk {
++                flushed |= with_mapped_vk(ranges, |mapped| unsafe {
++                    core.device.flush_mapped_memory_ranges(mapped).is_err()
++                });
++            }
++            for_each_sync_fd(ranges, |fd| {
++                flushed |= !crate::export::dmabuf_sync(
++                    fd,
++                    crate::export::DMA_BUF_SYNC_END | crate::export::DMA_BUF_SYNC_RW,
++                );
++            });
++            let returned = host_time();
++            let mut invalidated = false;
++            if has_vk {
++                invalidated |= with_mapped_vk(ranges, |mapped| unsafe {
++                    core.device.invalidate_mapped_memory_ranges(mapped).is_err()
++                });
++            }
++            for_each_sync_fd(ranges, |fd| {
++                invalidated |= !crate::export::dmabuf_sync(
++                    fd,
++                    crate::export::DMA_BUF_SYNC_START | crate::export::DMA_BUF_SYNC_RW,
++                );
++            });
++            let after = host_time();
++            [
++                (flushed, returned.saturating_sub(called)),
++                (invalidated, after.saturating_sub(returned)),
++            ]
++        };
++        #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+         let [(flushed, flush_nanos), (invalidated, invalidate_nanos)] =
+             with_mapped(ranges, |mapped| unsafe {
+                 let called = host_time();
+@@ -465,6 +529,7 @@ impl Coherence {
+ 
+ /// `call` with `ranges` as Vulkan names them: from an array on the stack for up to [`ON_STACK`]
+ /// of them, else collected.
++#[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+ fn with_mapped<R>(ranges: &[Range], call: impl FnOnce(&[vk::MappedMemoryRange]) -> R) -> R {
+     if ranges.len() <= ON_STACK {
+         let mut mapped = [vk::MappedMemoryRange::default(); ON_STACK];
+@@ -477,6 +542,68 @@ fn with_mapped<R>(ranges: &[Range], call: impl FnOnce(&[vk::MappedMemoryRange])
+     call(&mapped)
+ }
+ 
++/// Like `with_mapped`, restricted to ranges not backed by `DMA_BUF_IOCTL_SYNC`.
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++fn with_mapped_vk<R>(ranges: &[Range], call: impl FnOnce(&[vk::MappedMemoryRange]) -> R) -> R {
++    let mut stack = [vk::MappedMemoryRange::default(); ON_STACK];
++    let mut count = 0usize;
++    let mut spilled: Option<Vec<vk::MappedMemoryRange>> = None;
++    for range in ranges {
++        if range.dmabuf_sync_fd >= 0 {
++            continue;
++        }
++        let m = range.mapped();
++        if let Some(vec) = spilled.as_mut() {
++            vec.push(m);
++        } else if count < ON_STACK {
++            stack[count] = m;
++            count += 1;
++        } else {
++            let mut vec = Vec::with_capacity(ranges.len());
++            vec.extend_from_slice(&stack);
++            vec.push(m);
++            spilled = Some(vec);
++        }
++    }
++    match spilled.as_deref() {
++        Some(vec) => call(vec),
++        None => call(&stack[..count]),
++    }
++}
++
++/// Invokes `f` once for each unique non-negative `dmabuf_sync_fd` among `ranges`.
++#[cfg(all(unix, any(test, all(target_os = "android", target_arch = "aarch64"))))]
++fn for_each_sync_fd(ranges: &[Range], mut f: impl FnMut(libc::c_int)) {
++    let mut seen_stack = [-1 as libc::c_int; ON_STACK];
++    let mut seen_count = 0usize;
++    let mut seen_vec: Option<Vec<libc::c_int>> = None;
++    for range in ranges {
++        let fd = range.dmabuf_sync_fd;
++        if fd < 0 {
++            continue;
++        }
++        let dup = match seen_vec.as_deref() {
++            Some(vec) => vec.contains(&fd),
++            None => seen_stack[..seen_count].contains(&fd),
++        };
++        if dup {
++            continue;
++        }
++        if let Some(vec) = seen_vec.as_mut() {
++            vec.push(fd);
++        } else if seen_count < ON_STACK {
++            seen_stack[seen_count] = fd;
++            seen_count += 1;
++        } else {
++            let mut vec = Vec::with_capacity(ON_STACK * 2);
++            vec.extend_from_slice(&seen_stack);
++            vec.push(fd);
++            seen_vec = Some(vec);
++        }
++        f(fd);
++    }
++}
++
+ /// Which call was made: a flush at its point, or an invalidate, which only a settle makes, after
+ /// its flush of the same ranges.
+ #[derive(Clone, Copy)]
+@@ -612,4 +739,27 @@ mod exported_dmabuf_coherence_tests {
+         assert!(block_needs_coherence(Some(non_coherent_import), false));
+         assert!(!block_needs_coherence(Some(coherent_import), false));
+     }
++
++    #[cfg(unix)]
++    #[test]
++    fn sync_fd_deduplication_skips_negative_and_duplicates() {
++        use ash::vk::Handle;
++        let make = |mem, fd| {
++            let mut r = Range::widened(vk::DeviceMemory::from_raw(mem), 0, 64, 4096, 64).unwrap();
++            r.dmabuf_sync_fd = fd;
++            r
++        };
++        let ranges = [
++            make(1, -1),
++            make(2, 10),
++            make(2, 10),
++            make(3, 12),
++            make(4, -1),
++            make(2, 10),
++            make(5, 11),
++        ];
++        let mut fds = Vec::new();
++        for_each_sync_fd(&ranges, |fd| fds.push(fd));
++        assert_eq!(fds, vec![10, 12, 11]);
++    }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 584f5663ae9716a1de6be20009dc655bc3c9441e..b4554be92bf3889d9e5dfa094f89c5a11cbce445 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -935,6 +935,20 @@ impl Device {
+         {
+             pointers.push(ash::ext::image_compression_control::NAME.as_ptr());
+         }
++        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
++        let ahb_external_memory = {
++            let ahb_ext = crate::export::AHB_EXTERNAL_MEMORY_EXTENSION;
++            let enable = capabilities
++                .extensions
++                .contains(&ash::ext::queue_family_foreign::NAME)
++                && queried.extensions.iter().any(|ext| ext.as_c_str() == ahb_ext);
++            if enable && !extensions.iter().any(|name| name.as_c_str() == ahb_ext) {
++                pointers.push(ahb_ext.as_ptr());
++            }
++            enable
++        };
++        #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
++        let ahb_external_memory = false;
+         let mut info = vk::DeviceCreateInfo::default()
+             .queue_create_infos(std::slice::from_ref(&queue_info))
+             .enabled_extension_names(&pointers)
+@@ -1039,6 +1053,7 @@ impl Device {
+                 &counters,
+                 (window, buffers, planes, inputs, fetch_elements),
+                 array_sizing,
++                ahb_external_memory,
+             )
+         };
+         let (memory_types, exports, done, mut arrays, layouts) = match made {
+@@ -2507,6 +2522,7 @@ unsafe fn objects(
+     counters: &Counters,
+     (window, buffers, planes, inputs, fetch_elements): (u32, u32, bool, u32, u32),
+     array_sizing: crate::arrays::ArraySizing,
++    ahb_external_memory: bool,
+ ) -> Result<(floor::MemoryTypes, Exports, Done, Arrays, Layouts), Error> {
+     // SAFETY: the caller's contract.
+     let memory_types =
+@@ -2523,6 +2539,7 @@ unsafe fn objects(
+             &capabilities.extensions,
+             non_coherent_atom,
+             memory_types.shared,
++            ahb_external_memory,
+         )
+     }?;
+     // SAFETY: the device is live.
+diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-runtime/src/export.rs
+index 44da5d28bb2fe696a6fe46979edbe826efcbefd1..af19df4e351573405315a954de864d221e7857c1 100644
+--- a/crates/metal2vulkan-runtime/src/export.rs
++++ b/crates/metal2vulkan-runtime/src/export.rs
+@@ -110,17 +110,271 @@ pub(crate) enum SharedDmaBuf {
+     /// (including non-coherent Shared memory types maintained by `Coherence`, where address-only
+     /// GPU accesses require declaring the block when `Block::needs_coherence` is true).
+     DmaHeapImport(u32),
++    /// Allocated as an Android `AHardwareBuffer` (`FORMAT_BLOB`) and imported via
++    /// `VK_ANDROID_external_memory_android_hardware_buffer`, exposing the underlying `dma-buf` fd
++    /// to guest processes and maintaining cross-process cache coherence via `DMA_BUF_IOCTL_SYNC`.
++    AhbImport { memory_type: u32, dedicated: bool },
+ }
+ 
+ impl SharedDmaBuf {
+     /// The Vulkan memory type index used for Shared `DMA_BUF` pool allocations.
+     pub(crate) fn memory_type(self) -> u32 {
+         match self {
+-            Self::Export(mt) | Self::DmaHeapImport(mt) => mt,
++            Self::Export(mt)
++            | Self::DmaHeapImport(mt)
++            | Self::AhbImport {
++                memory_type: mt, ..
++            } => mt,
+         }
+     }
+ }
+ 
++/// `VK_ANDROID_external_memory_android_hardware_buffer` device extension name.
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++pub(crate) const AHB_EXTERNAL_MEMORY_EXTENSION: &CStr =
++    c"VK_ANDROID_external_memory_android_hardware_buffer";
++
++/// `VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID` (`1 << 10`).
++pub(crate) const AHB_HANDLE_TYPE: vk::ExternalMemoryHandleTypeFlags =
++    vk::ExternalMemoryHandleTypeFlags::from_raw(0x0000_0400);
++
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++pub(crate) const DMA_BUF_SYNC_READ: u64 = 1 << 0;
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++pub(crate) const DMA_BUF_SYNC_WRITE: u64 = 1 << 1;
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++pub(crate) const DMA_BUF_SYNC_RW: u64 = DMA_BUF_SYNC_READ | DMA_BUF_SYNC_WRITE;
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++pub(crate) const DMA_BUF_SYNC_START: u64 = 0;
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++pub(crate) const DMA_BUF_SYNC_END: u64 = 1 << 2;
++
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++const DMA_BUF_IOCTL_SYNC: libc::c_int = 0x4008_6200u32 as libc::c_int;
++
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++#[repr(C)]
++struct DmaBufSync {
++    flags: u64,
++}
++
++/// Issues `DMA_BUF_IOCTL_SYNC` on `fd` with `flags`, retrying `EINTR`.
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++pub(crate) fn dmabuf_sync(fd: libc::c_int, flags: u64) -> bool {
++    let mut sync = DmaBufSync { flags };
++    loop {
++        // SAFETY: `fd` is a live dma-buf descriptor owned by a live allocation and `sync` matches
++        // the Linux `struct dma_buf_sync` ABI.
++        let rc = unsafe { libc::ioctl(fd, DMA_BUF_IOCTL_SYNC, &mut sync) };
++        if rc == 0 {
++            return true;
++        }
++        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
++            return false;
++        }
++    }
++}
++
++/// `VkAndroidHardwareBufferPropertiesANDROID` (`sType = 1000129001`).
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++#[repr(C)]
++struct AndroidHardwareBufferProperties {
++    s_type: vk::StructureType,
++    p_next: *mut std::ffi::c_void,
++    allocation_size: u64,
++    memory_type_bits: u32,
++}
++
++/// `VkImportAndroidHardwareBufferInfoANDROID` (`sType = 1000129003`).
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++#[repr(C)]
++pub(crate) struct ImportAndroidHardwareBufferInfo {
++    pub(crate) s_type: vk::StructureType,
++    pub(crate) p_next: *const std::ffi::c_void,
++    pub(crate) buffer: *mut std::ffi::c_void,
++}
++
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++impl ImportAndroidHardwareBufferInfo {
++    pub(crate) fn new(buffer: *mut std::ffi::c_void) -> Self {
++        Self {
++            s_type: vk::StructureType::from_raw(1_000_129_003),
++            p_next: std::ptr::null(),
++            buffer,
++        }
++    }
++}
++
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++type PfnGetAhbProperties = unsafe extern "system" fn(
++    vk::Device,
++    *const std::ffi::c_void,
++    *mut AndroidHardwareBufferProperties,
++) -> vk::Result;
++
++/// RAII handle holding one reference to an Android `AHardwareBuffer`, released on drop.
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++pub(crate) struct AhbHandle {
++    ptr: *mut std::ffi::c_void,
++    release: unsafe extern "C" fn(*mut std::ffi::c_void),
++}
++
++// SAFETY: `AHardwareBuffer` is thread-safe reference-counted opaque memory owned by Android NDK.
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++unsafe impl Send for AhbHandle {}
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++unsafe impl Sync for AhbHandle {}
++
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++impl AhbHandle {
++    pub(crate) fn as_ptr(&self) -> *mut std::ffi::c_void {
++        self.ptr
++    }
++}
++
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++impl Drop for AhbHandle {
++    fn drop(&mut self) {
++        // SAFETY: `self.ptr` was returned by `AHardwareBuffer_allocate` and owns one reference.
++        unsafe { (self.release)(self.ptr) };
++    }
++}
++
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++#[repr(C)]
++struct AHardwareBufferDesc {
++    width: u32,
++    height: u32,
++    layers: u32,
++    format: u32,
++    usage: u64,
++    stride: u32,
++    rfu0: u32,
++    rfu1: u64,
++}
++
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++#[repr(C)]
++struct NativeHandle {
++    version: libc::c_int,
++    num_fds: libc::c_int,
++    num_ints: libc::c_int,
++    data: [libc::c_int; 1],
++}
++
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++struct AhbApi {
++    allocate: unsafe extern "C" fn(*const AHardwareBufferDesc, *mut *mut std::ffi::c_void) -> libc::c_int,
++    release: unsafe extern "C" fn(*mut std::ffi::c_void),
++    get_native_handle: unsafe extern "C" fn(*const std::ffi::c_void) -> *const NativeHandle,
++}
++
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++fn ahb_api() -> Option<&'static AhbApi> {
++    static API: std::sync::OnceLock<Option<AhbApi>> = std::sync::OnceLock::new();
++    API.get_or_init(|| unsafe {
++        let lookup = |handle: *mut libc::c_void| -> Option<AhbApi> {
++            let alloc = libc::dlsym(handle, c"AHardwareBuffer_allocate".as_ptr());
++            let rel = libc::dlsym(handle, c"AHardwareBuffer_release".as_ptr());
++            let nat = libc::dlsym(handle, c"AHardwareBuffer_getNativeHandle".as_ptr());
++            if alloc.is_null() || rel.is_null() || nat.is_null() {
++                return None;
++            }
++            Some(AhbApi {
++                allocate: std::mem::transmute(alloc),
++                release: std::mem::transmute(rel),
++                get_native_handle: std::mem::transmute(nat),
++            })
++        };
++        if let Some(api) = lookup(libc::RTLD_DEFAULT) {
++            return Some(api);
++        }
++        let lib = libc::dlopen(
++            c"libnativewindow.so".as_ptr(),
++            libc::RTLD_NOW | libc::RTLD_LOCAL,
++        );
++        if lib.is_null() {
++            return None;
++        }
++        lookup(lib)
++    })
++    .as_ref()
++}
++
++/// Allocates a `FORMAT_BLOB` Android `AHardwareBuffer` of `len` bytes with CPU+GPU buffer usages
++/// and duplicates its underlying `dma-buf` fd (`F_DUPFD_CLOEXEC`).
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++pub(crate) fn alloc_ahb_blob(len: u64) -> Result<(AhbHandle, std::os::fd::OwnedFd), Error> {
++    use std::os::fd::FromRawFd;
++    const AHARDWAREBUFFER_FORMAT_BLOB: u32 = 0x21;
++    const AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN: u64 = 3;
++    const AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN: u64 = 3 << 4;
++    const AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER: u64 = 1 << 24;
++    let width = u32::try_from(len).map_err(|_| Error::Vulkan {
++        call: "AHardwareBuffer_allocate",
++        result: vk::Result::ERROR_OUT_OF_HOST_MEMORY,
++    })?;
++    let Some(api) = ahb_api() else {
++        return Err(Error::Vulkan {
++            call: "AHardwareBuffer_allocate",
++            result: vk::Result::ERROR_EXTENSION_NOT_PRESENT,
++        });
++    };
++    let desc = AHardwareBufferDesc {
++        width,
++        height: 1,
++        layers: 1,
++        format: AHARDWAREBUFFER_FORMAT_BLOB,
++        usage: AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN
++            | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN
++            | AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER,
++        stride: 0,
++        rfu0: 0,
++        rfu1: 0,
++    };
++    let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
++    // SAFETY: `desc` matches Android NDK `AHardwareBuffer_Desc`.
++    let rc = unsafe { (api.allocate)(&desc, &mut ptr) };
++    if rc != 0 || ptr.is_null() {
++        let result = if rc == -libc::ENOMEM {
++            vk::Result::ERROR_OUT_OF_HOST_MEMORY
++        } else {
++            vk::Result::ERROR_INVALID_EXTERNAL_HANDLE
++        };
++        return Err(Error::Vulkan {
++            call: "AHardwareBuffer_allocate",
++            result,
++        });
++    }
++    let handle = AhbHandle {
++        ptr,
++        release: api.release,
++    };
++    // SAFETY: `handle.ptr` is a live AHardwareBuffer.
++    let native = unsafe { (api.get_native_handle)(handle.ptr) };
++    if native.is_null() {
++        return Err(Error::Vulkan {
++            call: "AHardwareBuffer_getNativeHandle",
++            result: vk::Result::ERROR_INVALID_EXTERNAL_HANDLE,
++        });
++    }
++    // SAFETY: `native` is a valid `native_handle_t` owned by `handle`.
++    let (num_fds, raw_fd) = unsafe { ((*native).num_fds, (*native).data[0]) };
++    if num_fds < 1 || raw_fd < 0 {
++        return Err(Error::Vulkan {
++            call: "AHardwareBuffer_getNativeHandle",
++            result: vk::Result::ERROR_INVALID_EXTERNAL_HANDLE,
++        });
++    }
++    // SAFETY: `raw_fd` is an open fd inside `handle`.
++    let duped = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 3) };
++    if duped < 0 {
++        return Err(classify_dma_heap_alloc_error(std::io::Error::last_os_error()));
++    }
++    // SAFETY: `duped` is a newly created open fd owned by us.
++    Ok((handle, unsafe { std::os::fd::OwnedFd::from_raw_fd(duped) }))
++}
++
+ /// What the device exports, read once as it is made.
+ pub(crate) struct Exports {
+     /// Whether the device exports each handle, by its place in [`ExportHandle::ALL`].
+@@ -143,6 +397,9 @@ pub(crate) struct Exports {
+     /// `VK_KHR_external_memory_fd`, where it is enabled.
+     #[cfg(unix)]
+     fd: Option<ash::khr::external_memory_fd::Device>,
++    /// `vkGetAndroidHardwareBufferPropertiesANDROID` when AHB external memory is enabled.
++    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
++    ahb_props: Option<PfnGetAhbProperties>,
+     /// `VK_EXT_image_drm_format_modifier`, where it is enabled: the modifier the driver chose
+     /// for a dma-buf surface's image of the consumer's modifiers.
+     #[cfg(unix)]
+@@ -169,6 +426,7 @@ impl Exports {
+         extensions: &[&CStr],
+         non_coherent_atom: u64,
+         shared_memory_type: u32,
++        ahb_external_memory: bool,
+     ) -> Result<Exports, Error> {
+         let enabled = |name: &CStr| extensions.contains(&name);
+         let dmabuf_features = |handle: ExportHandle| {
+@@ -200,6 +458,20 @@ impl Exports {
+         #[cfg(unix)]
+         let fd = enabled(ash::khr::external_memory_fd::NAME)
+             .then(|| ash::khr::external_memory_fd::Device::new(instance, device));
++        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
++        let ahb_props: Option<PfnGetAhbProperties> = if ahb_external_memory {
++            // SAFETY: `device` was created with `VK_ANDROID_external_memory_android_hardware_buffer`.
++            unsafe {
++                instance
++                    .get_device_proc_addr(
++                        device.handle(),
++                        c"vkGetAndroidHardwareBufferPropertiesANDROID".as_ptr(),
++                    )
++                    .map(|pfn| std::mem::transmute(pfn))
++            }
++        } else {
++            None
++        };
+         #[cfg(target_os = "android")]
+         let shared_dmabuf = {
+             let feats = if enabled(ash::khr::external_memory_fd::NAME)
+@@ -266,13 +538,61 @@ impl Exports {
+                     .map(SharedDmaBuf::DmaHeapImport);
+                 }
+             }
++            #[cfg(target_arch = "aarch64")]
++            if found.is_none() && ahb_external_memory {
++                if let Some(get_ahb_props) = ahb_props {
++                    // SAFETY: live instance/physical/device; `queue` is exclusively owned at startup.
++                    let mem_props =
++                        unsafe { instance.get_physical_device_memory_properties(physical) };
++                    let mut ext_props = vk::ExternalBufferProperties::default();
++                    let ext_info = vk::PhysicalDeviceExternalBufferInfo::default()
++                        .usage(floor::BUFFER_USAGE)
++                        .handle_type(AHB_HANDLE_TYPE);
++                    unsafe {
++                        instance.get_physical_device_external_buffer_properties(
++                            physical,
++                            &ext_info,
++                            &mut ext_props,
++                        )
++                    };
++                    let ahb_feats = ext_props
++                        .external_memory_properties
++                        .external_memory_features;
++                    if ahb_feats.contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE) {
++                        let dedicated =
++                            ahb_feats.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY);
++                        found = unsafe {
++                            probe_ahb_shared_dmabuf(
++                                device,
++                                get_ahb_props,
++                                &mem_props,
++                                queue_family,
++                                queue,
++                                non_coherent_atom,
++                                shared_memory_type,
++                                dedicated,
++                            )?
++                        }
++                        .map(|memory_type| SharedDmaBuf::AhbImport {
++                            memory_type,
++                            dedicated,
++                        });
++                    }
++                }
++            }
+             #[cfg(not(target_arch = "aarch64"))]
+-            let _ = non_coherent_atom;
++            let _ = (non_coherent_atom, ahb_external_memory);
+             found
+         };
+         #[cfg(not(target_os = "android"))]
+         let shared_dmabuf: Option<SharedDmaBuf> = {
+-            let _ = (queue, queue_family, non_coherent_atom, shared_memory_type);
++            let _ = (
++                queue,
++                queue_family,
++                non_coherent_atom,
++                shared_memory_type,
++                ahb_external_memory,
++            );
+             None
+         };
+         Ok(Exports {
+@@ -283,6 +603,8 @@ impl Exports {
+             modifiers: enabled(ash::ext::image_drm_format_modifier::NAME),
+             #[cfg(unix)]
+             fd,
++            #[cfg(all(target_os = "android", target_arch = "aarch64"))]
++            ahb_props,
+             #[cfg(unix)]
+             drm: enabled(ash::ext::image_drm_format_modifier::NAME)
+                 .then(|| ash::ext::image_drm_format_modifier::Device::new(instance, device)),
+@@ -292,6 +614,39 @@ impl Exports {
+         })
+     }
+ 
++    /// Queries `vkGetAndroidHardwareBufferPropertiesANDROID` for `ahb`.
++    ///
++    /// # Safety
++    ///
++    /// `device` is this `Exports`' live device and `ahb` is a live `AHardwareBuffer`.
++    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
++    pub(crate) unsafe fn ahb_properties(
++        &self,
++        device: vk::Device,
++        ahb: *mut std::ffi::c_void,
++    ) -> Result<(u64, u32), Error> {
++        let Some(get_props) = self.ahb_props else {
++            return Err(Error::Vulkan {
++                call: "vkGetAndroidHardwareBufferPropertiesANDROID",
++                result: vk::Result::ERROR_EXTENSION_NOT_PRESENT,
++            });
++        };
++        let mut props = AndroidHardwareBufferProperties {
++            s_type: vk::StructureType::from_raw(1_000_129_001),
++            p_next: std::ptr::null_mut(),
++            allocation_size: 0,
++            memory_type_bits: 0,
++        };
++        let result = unsafe { get_props(device, ahb.cast_const(), &mut props) };
++        if result != vk::Result::SUCCESS {
++            return Err(Error::Vulkan {
++                call: "vkGetAndroidHardwareBufferPropertiesANDROID",
++                result,
++            });
++        }
++        Ok((props.allocation_size, props.memory_type_bits))
++    }
++
+     /// Whether the device exports `handle`.
+     pub(crate) fn offers(&self, handle: ExportHandle) -> bool {
+         let at = ExportHandle::ALL.iter().position(|&h| h == handle);
+@@ -765,6 +1120,7 @@ unsafe fn probe_dma_heap_gpu_roundtrip(
+     mapped: *mut std::ffi::c_void,
+     total_len: u64,
+     shared_coherent: bool,
++    sync_fd: Option<libc::c_int>,
+ ) -> ProbeSync {
+     const SUB_OFF: u64 = 32 << 10;
+     const SUB_WORDS: usize = 1024;
+@@ -818,7 +1174,8 @@ unsafe fn probe_dma_heap_gpu_roundtrip(
+                         unsafe {
+                             std::sync::atomic::AtomicU32::from_ptr(m_lo.add(i))
+                                 .store(PAT_LO + i as u32, std::sync::atomic::Ordering::SeqCst);
+-                            std::sync::atomic::AtomicU32::from_ptr(m_hi.add(i))
++                            let hi = if sync_fd.is_some() { v_hi } else { m_hi };
++                            std::sync::atomic::AtomicU32::from_ptr(hi.add(i))
+                                 .store(PAT_HI + i as u32, std::sync::atomic::Ordering::SeqCst);
+                         }
+                     }
+@@ -826,8 +1183,13 @@ unsafe fn probe_dma_heap_gpu_roundtrip(
+                         probe_flush_range(memory, 0, SUB_BYTES, total_len, non_coherent_atom),
+                         probe_flush_range(memory, SUB_OFF, SUB_BYTES, total_len, non_coherent_atom),
+                     ];
+-                    let flushed = shared_coherent
+-                        || unsafe { device.flush_mapped_memory_ranges(&ranges) }.is_ok();
++                    let flushed = match sync_fd {
++                        Some(fd) => dmabuf_sync(fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW),
++                        None => {
++                            shared_coherent
++                                || unsafe { device.flush_mapped_memory_ranges(&ranges) }.is_ok()
++                        }
++                    };
+                     let begin = vk::CommandBufferBeginInfo::default()
+                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+                     let copies = [
+@@ -886,9 +1248,22 @@ unsafe fn probe_dma_heap_gpu_roundtrip(
+                                     let sinval = stage_coherent
+                                         || unsafe { device.invalidate_mapped_memory_ranges(&srange) }
+                                             .is_ok();
+-                                    let inval = shared_coherent
+-                                        || unsafe { device.invalidate_mapped_memory_ranges(&ranges) }
+-                                            .is_ok();
++                                    let inval = match sync_fd {
++                                        Some(fd) => {
++                                            dmabuf_sync(fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW)
++                                                && dmabuf_sync(
++                                                    fd,
++                                                    DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW,
++                                                )
++                                        }
++                                        None => {
++                                            shared_coherent
++                                                || unsafe {
++                                                    device.invalidate_mapped_memory_ranges(&ranges)
++                                                }
++                                                .is_ok()
++                                        }
++                                    };
+                                     let ok = sinval
+                                         && inval
+                                         && (0..SUB_WORDS).all(|i| unsafe {
+@@ -1058,6 +1433,142 @@ unsafe fn probe_dma_heap_shared_dmabuf(
+                             mapped,
+                             PROBE_LEN,
+                             shared_coherent,
++                            None,
++                        )
++                    } {
++                        ProbeSync::Done(coherent) => ok = coherent,
++                        ProbeSync::Failed { error, idle } => {
++                            completed = idle;
++                            sync_error = Some(error);
++                        }
++                    }
++                    unsafe { libc::munmap(mapped, PROBE_LEN as usize) };
++                }
++                unsafe { device.unmap_memory(memory) };
++            }
++        }
++    }
++    if completed {
++        unsafe {
++            device.destroy_buffer(buffer, None);
++            device.free_memory(memory, None);
++        }
++    }
++    if let Some(error) = sync_error {
++        return Err(error);
++    }
++    Ok(ok.then_some(shared_memory_type))
++}
++
++/// Startup probe on aarch64 Android verifying that a 64 KiB `FORMAT_BLOB` `AHardwareBuffer`
++/// imports into `shared_memory_type` with `floor::BUFFER_USAGE` and `DEVICE_ADDRESS`, maps via
++/// both `vkMapMemory` and `mmap` on its underlying `dma-buf` fd, and passes bidirectional GPU
++/// read/write visibility across both mappings using `DMA_BUF_IOCTL_SYNC`.
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++#[allow(clippy::too_many_arguments)]
++unsafe fn probe_ahb_shared_dmabuf(
++    device: &ash::Device,
++    get_ahb_props: PfnGetAhbProperties,
++    mem_props: &vk::PhysicalDeviceMemoryProperties,
++    queue_family: u32,
++    queue: vk::Queue,
++    non_coherent_atom: u64,
++    shared_memory_type: u32,
++    dedicated: bool,
++) -> Result<Option<u32>, Error> {
++    use std::os::fd::AsRawFd;
++    const PROBE_LEN: u64 = 64 << 10;
++    if shared_memory_type >= mem_props.memory_type_count.min(32)
++        || !mem_props.memory_types[shared_memory_type as usize]
++            .property_flags
++            .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
++    {
++        return Ok(None);
++    }
++    let Ok((ahb, fd)) = alloc_ahb_blob(PROBE_LEN) else {
++        return Ok(None);
++    };
++    let mut ext_buf =
++        vk::ExternalMemoryBufferCreateInfo::default().handle_types(AHB_HANDLE_TYPE);
++    let buf_info = vk::BufferCreateInfo::default()
++        .push_next(&mut ext_buf)
++        .size(PROBE_LEN)
++        .usage(floor::BUFFER_USAGE)
++        .sharing_mode(vk::SharingMode::EXCLUSIVE);
++    let Ok(buffer) = (unsafe { device.create_buffer(&buf_info, None) }) else {
++        return Ok(None);
++    };
++    let req = unsafe { device.get_buffer_memory_requirements(buffer) };
++    let mut ahb_props = AndroidHardwareBufferProperties {
++        s_type: vk::StructureType::from_raw(1_000_129_001),
++        p_next: std::ptr::null_mut(),
++        allocation_size: 0,
++        memory_type_bits: 0,
++    };
++    if unsafe { get_ahb_props(device.handle(), ahb.as_ptr().cast_const(), &mut ahb_props) }
++        != vk::Result::SUCCESS
++    {
++        unsafe { device.destroy_buffer(buffer, None) };
++        return Ok(None);
++    }
++    let bits = req.memory_type_bits & ahb_props.memory_type_bits;
++    if ahb_props.allocation_size < req.size.max(PROBE_LEN)
++        || (bits & (1u32 << shared_memory_type)) == 0
++    {
++        unsafe { device.destroy_buffer(buffer, None) };
++        return Ok(None);
++    }
++    let mut flags = memory::payload_flags();
++    let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
++    let mut import_info = ImportAndroidHardwareBufferInfo::new(ahb.as_ptr());
++    let mut alloc_info = vk::MemoryAllocateInfo::default()
++        .allocation_size(ahb_props.allocation_size)
++        .memory_type_index(shared_memory_type)
++        .push_next(&mut flags);
++    if dedicated {
++        alloc_info = alloc_info.push_next(&mut dedicated_info);
++    }
++    import_info.p_next = alloc_info.p_next;
++    alloc_info.p_next = std::ptr::from_ref(&import_info).cast();
++    let Ok(memory) = (unsafe { device.allocate_memory(&alloc_info, None) }) else {
++        unsafe { device.destroy_buffer(buffer, None) };
++        return Ok(None);
++    };
++    let mut ok = false;
++    let mut completed = true;
++    let mut sync_error: Option<Error> = None;
++    if unsafe { device.bind_buffer_memory(buffer, memory, 0) }.is_ok() {
++        let bda_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
++        let bda = unsafe { device.get_buffer_device_address(&bda_info) };
++        if bda != 0 {
++            if let Ok(vptr) =
++                unsafe { device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }
++            {
++                let mapped = unsafe {
++                    libc::mmap(
++                        std::ptr::null_mut(),
++                        PROBE_LEN as usize,
++                        libc::PROT_READ | libc::PROT_WRITE,
++                        libc::MAP_SHARED,
++                        fd.as_raw_fd(),
++                        0,
++                    )
++                };
++                if mapped != libc::MAP_FAILED {
++                    match unsafe {
++                        probe_dma_heap_gpu_roundtrip(
++                            device,
++                            mem_props,
++                            queue_family,
++                            queue,
++                            non_coherent_atom,
++                            buffer,
++                            memory,
++                            vptr,
++                            mapped,
++                            PROBE_LEN,
++                            false,
++                            Some(fd.as_raw_fd()),
+                         )
+                     } {
+                         ProbeSync::Done(coherent) => ok = coherent,
+@@ -1096,6 +1607,14 @@ mod shared_dmabuf_tests {
+     fn shared_dmabuf_reports_memory_type() {
+         assert_eq!(SharedDmaBuf::Export(1).memory_type(), 1);
+         assert_eq!(SharedDmaBuf::DmaHeapImport(2).memory_type(), 2);
++        assert_eq!(
++            SharedDmaBuf::AhbImport {
++                memory_type: 3,
++                dedicated: false,
++            }
++            .memory_type(),
++            3
++        );
+     }
+ 
+     #[test]
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index dd79f44d70c56a0e19497acc03fc9eb6dcd9d9c2..f0022399b76cdfae3f00bb42c8d4a4ddd0e26d76 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -839,6 +839,10 @@ pub(crate) struct Memory {
+     exported_dmabuf: bool,
+     /// True only when this external `DMA_BUF` Shared pool block is `HOST_COHERENT`.
+     dmabuf_coherent: bool,
++    /// Underlying `dma-buf` fd requiring `DMA_BUF_IOCTL_SYNC` on `Coherence` flush/settle
++    /// (`-1` when not an AHB-backed Shared pool block).
++    #[cfg(unix)]
++    dmabuf_sync_fd: libc::c_int,
+     /// A Private block in another memory type than the Private one, which was out of memory.
+     spilled: bool,
+     /// A texture block's: how far images of each kind ever reached into its allocation, which it
+@@ -921,6 +925,13 @@ impl Memory {
+         self.dmabuf_coherent
+     }
+ 
++    /// Underlying `dma-buf` fd requiring `DMA_BUF_IOCTL_SYNC` in `Coherence`, when this block
++    /// comes from an Android `AHardwareBuffer` Shared pool allocation.
++    #[cfg(unix)]
++    pub(crate) fn dmabuf_sync_fd(&self) -> Option<libc::c_int> {
++        (self.dmabuf_sync_fd >= 0).then_some(self.dmabuf_sync_fd)
++    }
++
+     /// The `VkBuffer` that commands reach the block's byte `offset` through, and that byte's offset
+     /// in it: the allocation's buffer, which spans the allocation, at the block's base plus
+     /// `offset`.
+@@ -964,6 +975,8 @@ impl Memory {
+             memory_type: index,
+             exported_dmabuf: false,
+             dmabuf_coherent: false,
++            #[cfg(unix)]
++            dmabuf_sync_fd: -1,
+             spilled: false,
+             sides: Sides::new(len),
+             own: Some(own),
+@@ -1395,6 +1408,14 @@ struct Allocation {
+     /// allocation and closed when the allocation is freed.
+     #[cfg(unix)]
+     dmabuf: Option<Arc<std::os::fd::OwnedFd>>,
++    /// Kept `AHardwareBuffer` reference for `SharedDmaBuf::AhbImport` allocations; dropped in
++    /// `free_allocation` after `vkFreeMemory`.
++    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
++    ahb: Option<crate::export::AhbHandle>,
++    /// True when `Coherence` must maintain cross-process cache coherence via `DMA_BUF_IOCTL_SYNC`
++    /// on `dmabuf` (`SharedDmaBuf::AhbImport`).
++    #[cfg(unix)]
++    dmabuf_sync: bool,
+     device_local: bool,
+     memory_type: u32,
+     exported_dmabuf: bool,
+@@ -2204,6 +2225,8 @@ struct Carve {
+     memory_type: u32,
+     exported_dmabuf: bool,
+     dmabuf_coherent: bool,
++    #[cfg(unix)]
++    dmabuf_sync_fd: libc::c_int,
+     spilled: bool,
+     sides: Sides,
+ }
+@@ -2227,6 +2250,8 @@ impl Carve {
+             memory_type: self.memory_type,
+             exported_dmabuf: self.exported_dmabuf,
+             dmabuf_coherent: self.dmabuf_coherent,
++            #[cfg(unix)]
++            dmabuf_sync_fd: self.dmabuf_sync_fd,
+             spilled: self.spilled,
+             sides: self.sides,
+             own: None,
+@@ -3222,6 +3247,10 @@ impl Pool {
+                 mapping: None,
+                 #[cfg(unix)]
+                 dmabuf: None,
++                #[cfg(all(target_os = "android", target_arch = "aarch64"))]
++                ahb: None,
++                #[cfg(unix)]
++                dmabuf_sync: false,
+                 memory_type: 0,
+                 exported_dmabuf: false,
+                 dmabuf_coherent: false,
+@@ -4130,6 +4159,15 @@ impl Allocation {
+             memory_type: self.memory_type,
+             exported_dmabuf: self.exported_dmabuf,
+             dmabuf_coherent: self.dmabuf_coherent,
++            #[cfg(unix)]
++            dmabuf_sync_fd: if self.dmabuf_sync {
++                self.dmabuf.as_ref().map_or(-1, |fd| {
++                    use std::os::fd::AsRawFd;
++                    fd.as_raw_fd()
++                })
++            } else {
++                -1
++            },
+             spilled: self.spilled,
+             sides: self.sides,
+         }
+@@ -5418,6 +5456,88 @@ unsafe fn allocate_dma_heap_shared(
+     result.map(|(memory, fd)| (memory, false, fd))
+ }
+ 
++/// Allocates an Android `AHardwareBuffer` (`FORMAT_BLOB`) of `alloc_size` bytes and imports it
++/// into `memory_type_index` via `VK_ANDROID_external_memory_android_hardware_buffer`.
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++#[allow(clippy::too_many_arguments)]
++unsafe fn allocate_ahb_shared(
++    core: &Core,
++    buffer: vk::Buffer,
++    alloc_size: u64,
++    memory_type_index: u32,
++    buffer_type_bits: u32,
++    bytes: u64,
++    dedicated: bool,
++    site: Option<Site>,
++) -> Result<
++    (
++        vk::DeviceMemory,
++        bool,
++        crate::export::AhbHandle,
++        std::os::fd::OwnedFd,
++    ),
++    Error,
++> {
++    if memory_type_index >= 32 || (buffer_type_bits & (1u32 << memory_type_index)) == 0 {
++        return Err(Error::Vulkan {
++            call: "vkAllocateMemory",
++            result: vk::Result::ERROR_INVALID_EXTERNAL_HANDLE,
++        });
++    }
++    #[cfg(not(all(test, any(m2v_gpu, m2v_cpu_icd))))]
++    let max = core.max_allocations;
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    let max = core.spill_max_allocations();
++    let result = allocate_retried(core, MemoryClass::Shared, || {
++        charge_host(core, bytes)?;
++        let (ahb, fd) = match crate::export::alloc_ahb_blob(alloc_size) {
++            Ok(made) => made,
++            Err(error) => {
++                core.counters.fall_by(Gauge::HostBytes, bytes);
++                return Err(error);
++            }
++        };
++        let (ahb_size, ahb_bits) =
++            match unsafe { core.exports.ahb_properties(core.device.handle(), ahb.as_ptr()) } {
++                Ok(props) => props,
++                Err(error) => {
++                    core.counters.fall_by(Gauge::HostBytes, bytes);
++                    return Err(error);
++                }
++            };
++        if ahb_size < alloc_size
++            || !dma_heap_memory_type_compatible(memory_type_index, buffer_type_bits, ahb_bits)
++        {
++            core.counters.fall_by(Gauge::HostBytes, bytes);
++            return Err(Error::Vulkan {
++                call: "vkAllocateMemory",
++                result: vk::Result::ERROR_INVALID_EXTERNAL_HANDLE,
++            });
++        }
++        let mut export_flags = payload_flags();
++        let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
++        let mut import_ahb = crate::export::ImportAndroidHardwareBufferInfo::new(ahb.as_ptr());
++        let mut allocate_info = vk::MemoryAllocateInfo::default()
++            .allocation_size(ahb_size)
++            .memory_type_index(memory_type_index)
++            .push_next(&mut export_flags);
++        if dedicated {
++            allocate_info = allocate_info.push_next(&mut dedicated_info);
++        }
++        import_ahb.p_next = allocate_info.p_next;
++        allocate_info.p_next = std::ptr::from_ref(&import_ahb).cast();
++        let made = unsafe { allocate(&core.device, &core.counters, max, &allocate_info, site) };
++        match made {
++            Ok(memory) => Ok((memory, ahb, fd)),
++            Err(error) => {
++                core.counters.fall_by(Gauge::HostBytes, bytes);
++                Err(error)
++            }
++        }
++    });
++    result.map(|(memory, ahb, fd)| (memory, false, ahb, fd))
++}
++
+ fn make_allocation(
+     core: &Core,
+     store: Store,
+@@ -5446,8 +5566,12 @@ fn make_allocation(
+         true => (crate::replay::POOL_BUFFER, crate::replay::POOL_MEMORY),
+         false => Default::default(),
+     };
+-    let mut external_buf = vk::ExternalMemoryBufferCreateInfo::default()
+-        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
++    let ext_handle_type = match shared_dmabuf {
++        Some(crate::export::SharedDmaBuf::AhbImport { .. }) => crate::export::AHB_HANDLE_TYPE,
++        _ => vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
++    };
++    let mut external_buf =
++        vk::ExternalMemoryBufferCreateInfo::default().handle_types(ext_handle_type);
+     let mut export_mem = vk::ExportMemoryAllocateInfo::default()
+         .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+     let mut info = vk::BufferCreateInfo::default()
+@@ -5484,6 +5608,8 @@ fn make_allocation(
+     let bits = requirements.memory_type_bits;
+     #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+     let mut imported_dmabuf: Option<std::os::fd::OwnedFd> = None;
++    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
++    let mut imported_ahb: Option<crate::export::AhbHandle> = None;
+     let alloc_result = match shared_dmabuf {
+         Some(crate::export::SharedDmaBuf::DmaHeapImport(_)) => {
+             #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+@@ -5512,6 +5638,39 @@ fn make_allocation(
+                 })
+             }
+         }
++        Some(crate::export::SharedDmaBuf::AhbImport { dedicated, .. }) => {
++            #[cfg(all(target_os = "android", target_arch = "aarch64"))]
++            {
++                let alloc_size = requirements.size.max(len);
++                match unsafe {
++                    allocate_ahb_shared(
++                        core, buffer, alloc_size, index, bits, len, dedicated, site,
++                    )
++                } {
++                    Ok((memory, spilled, ahb, fd)) => {
++                        imported_ahb = Some(ahb);
++                        imported_dmabuf = Some(fd);
++                        Ok((
++                            memory,
++                            Took {
++                                bytes: len,
++                                spilled,
++                                charged: len,
++                            },
++                        ))
++                    }
++                    Err(error) => Err(error),
++                }
++            }
++            #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
++            {
++                let _ = dedicated;
++                Err(Error::Vulkan {
++                    call: "vkAllocateMemory",
++                    result: vk::Result::ERROR_EXTENSION_NOT_PRESENT,
++                })
++            }
++        }
+         // SAFETY: the floor chose the memory type for buffers of this usage on this device, and
+         // `bufferDeviceAddress` is enabled; a spill takes a type the buffer's requirements allow.
+         _ => unsafe { allocate_spilling(core, class, bits, &allocate_info, len, site) },
+@@ -5536,6 +5695,10 @@ fn make_allocation(
+         mapping: None,
+         #[cfg(unix)]
+         dmabuf: None,
++        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
++        ahb: imported_ahb,
++        #[cfg(unix)]
++        dmabuf_sync: matches!(shared_dmabuf, Some(crate::export::SharedDmaBuf::AhbImport { .. })),
+         memory_type: index,
+         exported_dmabuf: export_dmabuf,
+         dmabuf_coherent,
+@@ -6499,6 +6662,9 @@ mod dmabuf_fit_tests {
+             unit_len: ALLOCATION_LEN,
+             mapping: None,
+             dmabuf,
++            #[cfg(all(target_os = "android", target_arch = "aarch64"))]
++            ahb: None,
++            dmabuf_sync: false,
+             device_local: true,
+             memory_type: 4,
+             exported_dmabuf,
+@@ -6577,6 +6743,9 @@ mod dmabuf_fit_tests {
+                 unit_len: PRIVATE_ALLOCATION_LEN,
+                 mapping: None,
+                 dmabuf: None,
++                #[cfg(all(target_os = "android", target_arch = "aarch64"))]
++                ahb: None,
++                dmabuf_sync: false,
+                 device_local: true,
+                 memory_type: 0,
+                 exported_dmabuf: false,
+@@ -6753,6 +6922,10 @@ mod dmabuf_fit_tests {
+                 mapping: None,
+                 #[cfg(unix)]
+                 dmabuf: None,
++                #[cfg(all(target_os = "android", target_arch = "aarch64"))]
++                ahb: None,
++                #[cfg(unix)]
++                dmabuf_sync: false,
+                 device_local: true,
+                 memory_type: 0,
+                 exported_dmabuf: false,
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 5188c23dd4ecd36aa33e0ef287e9cbdcb076a4a0..ad41a68749499d2747652f9fa416a9d42f2d7ae8 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -90,7 +90,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 669;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2753;
++pub const RUNTIME_VERSION: u32 = 2754;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
