@@ -353,8 +353,16 @@ typedef struct FbEntry {
 typedef struct {
     VkDescriptorPool pool;
     VkDescriptorSet set;
+    VkDescriptorSetLayout layout;
     struct UdsArray* arrays[2];
 } UdsSet;
+
+enum { UDS_SAMPLES = 15, UDS_TEMPLATE_MAX = 128 };
+typedef struct {
+    uint64_t ns[2][UDS_SAMPLES];
+    unsigned samples;
+    int use_template;
+} UdsTrial;
 
 typedef struct {
     VkQueue queue;
@@ -390,6 +398,8 @@ typedef struct Device {
     VkDescriptorImageInfo* uds_infos;
     VkWriteDescriptorSet* uds_writes;
     UdsSet mirrors[8];
+    UdsTrial trials[3];
+    int templates_off;
     UdsQueue submitted[8];
     VkSemaphore timelines[32];
     int extra_queues;
@@ -398,6 +408,7 @@ typedef struct Device {
     _Atomic uint64_t stat_uds_skipped, stat_uds_joined, stat_uds_busy, stat_uds_max_ns;
     _Atomic uint64_t stat_no_shader, stat_uds_unknown, stat_uds_retries, stat_uds_recovered;
     _Atomic uint64_t stat_uds_extra_checks, stat_uds_late_recovered;
+    _Atomic uint64_t stat_template_calls, stat_template_writes, stat_template_ns;
     _Atomic uint64_t stat_draw_compile_ns, stat_draw_compile_max_ns;
     _Atomic uint64_t stat_color_pipes, stat_variant_wait_max_ns, stat_driver_max_ns;
     _Atomic unsigned slow_compiles[2];
@@ -852,10 +863,23 @@ static VkResult VKAPI_CALL AllocateDescriptorSets(VkDevice dev, const VkDescript
     if (r == VK_SUCCESS && d->coalesce_uds && i->descriptorSetCount == 1) {
         pthread_mutex_lock(&d->uds_lock);
         UdsSet* s = mirror_set(d, VK_NULL_HANDLE);
-        if (s) *s = (UdsSet){.set = sets[0], .pool = i->descriptorPool};
+        if (s) *s = (UdsSet){.set = sets[0], .pool = i->descriptorPool,
+                             .layout = i->pSetLayouts ? i->pSetLayouts[0] : VK_NULL_HANDLE};
         pthread_mutex_unlock(&d->uds_lock);
     }
     return r;
+}
+
+static void VKAPI_CALL DestroyDescriptorSetLayout(VkDevice dev, VkDescriptorSetLayout layout,
+                                                  const VkAllocationCallbacks* a) {
+    Device* d = device_of(dev);
+    if (d->coalesce_uds) {
+        pthread_mutex_lock(&d->uds_lock);
+        for (unsigned i = 0; i < 8; ++i)
+            if (d->mirrors[i].layout == layout) d->mirrors[i].layout = VK_NULL_HANDLE;
+        pthread_mutex_unlock(&d->uds_lock);
+    }
+    d->DestroyDescriptorSetLayout(dev, layout, a);
 }
 
 static void remember_image(UdsArray* a, uint32_t idx, VkDescriptorImageInfo info) {
@@ -964,10 +988,79 @@ static int reserve_uds(Device* d, uint32_t n) {
     return 1;
 }
 
+// Compare the two driver entry points on real updates of similar size. Include
+// creation and destruction, never replay an update just to take a measurement.
+// The lower cost per range has to survive both preemption and driver jitter.
+static void record_uds_trial(UdsTrial* t, unsigned bucket, uint32_t nw, uint64_t dt) {
+    if (t->samples >= 2 * UDS_SAMPLES) return;
+    uint64_t* sorted = t->ns[t->samples & 1];
+    unsigned i = t->samples / 2;
+    uint64_t cost = dt / nw;
+    while (i && sorted[i - 1] > cost) {
+        sorted[i] = sorted[i - 1];
+        --i;
+    }
+    sorted[i] = cost;
+    if (++t->samples == 2 * UDS_SAMPLES) {
+        uint64_t plain = t->ns[0][UDS_SAMPLES / 2], packed = t->ns[1][UDS_SAMPLES / 2];
+        t->use_template = packed < plain - plain / 6;
+        say("descriptor trial ranges=%s plain_ns=%llu template_ns=%llu chosen=%s",
+            bucket == 0 ? "2" : bucket == 1 ? "3-7" : "8-128",
+            (unsigned long long)plain, (unsigned long long)packed, t->use_template ? "template" : "plain");
+    }
+}
+
+// coalesce_pending_uds packs consecutive image infos in exactly the order of
+// the writes. An entry covers only that range, never the hole before the next
+// one. All template use is inside uds_lock and ends before any layout teardown.
+static int template_uds(Device* d, VkDescriptorSetLayout layout, uint32_t n, const VkWriteDescriptorSet* w) {
+    VkDescriptorUpdateTemplateEntry entries[UDS_TEMPLATE_MAX];
+    for (uint32_t i = 0; i < n; ++i) {
+        entries[i] = (VkDescriptorUpdateTemplateEntry){w[i].dstBinding, w[i].dstArrayElement,
+            w[i].descriptorCount, w[i].descriptorType,
+            (size_t)(w[i].pImageInfo - w[0].pImageInfo) * sizeof(VkDescriptorImageInfo), sizeof(VkDescriptorImageInfo)};
+    }
+    VkDescriptorUpdateTemplateCreateInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+        .descriptorUpdateEntryCount = n, .pDescriptorUpdateEntries = entries,
+        .templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET, .descriptorSetLayout = layout};
+    VkDescriptorUpdateTemplate update = VK_NULL_HANDLE;
+    VkResult r = d->CreateDescriptorUpdateTemplate(d->handle, &ci, NULL, &update);
+    if (r != VK_SUCCESS || !update) {
+        d->templates_off = 1;
+        say("descriptor template unavailable (%d), using ordinary writes", r);
+        return 0;
+    }
+    d->UpdateDescriptorSetWithTemplate(d->handle, w[0].dstSet, update, w[0].pImageInfo);
+    d->DestroyDescriptorUpdateTemplate(d->handle, update, NULL);
+    return 1;
+}
+
 static void send_uds(Device* d, uint32_t nw, VkWriteDescriptorSet* writes) {
     uint64_t t0 = adapt_now_ns();
-    d->UpdateDescriptorSets(d->handle, nw, writes, 0, NULL);
+    unsigned bucket = nw == 2 ? 0 : nw < 8 ? 1 : 2;
+    UdsTrial* t = &d->trials[bucket];
+    int sample = t->samples < 2 * UDS_SAMPLES;
+    int packed = 0, eligible = 0;
+    if (nw >= 2 && nw <= UDS_TEMPLATE_MAX && !d->templates_off && (sample || t->use_template) &&
+        d->CreateDescriptorUpdateTemplate && d->UpdateDescriptorSetWithTemplate && d->DestroyDescriptorUpdateTemplate &&
+        writes[0].dstSet == writes[nw - 1].dstSet) {
+        UdsSet* s = mirror_set(d, writes[0].dstSet);
+        // Only the runtime's initialized bindless sets, sorted by set, binding and element.
+        if (s && s->layout && s->arrays[0]) {
+            eligible = 1;
+            if (sample ? (t->samples & 1) : t->use_template)
+                packed = template_uds(d, s->layout, nw, writes);
+        }
+    }
+    if (!packed) d->UpdateDescriptorSets(d->handle, nw, writes, 0, NULL);
     uint64_t dt = adapt_now_ns() - t0;
+    if (eligible && sample && !d->templates_off) record_uds_trial(t, bucket, nw, dt);
+    if (packed) {
+        atomic_fetch_add_explicit(&d->stat_template_calls, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&d->stat_template_writes, nw, memory_order_relaxed);
+        atomic_fetch_add_explicit(&d->stat_template_ns, dt, memory_order_relaxed);
+    }
     atomic_fetch_add_explicit(&d->stat_uds_flushes, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&d->stat_uds_writes, nw, memory_order_relaxed);
     atomic_fetch_add_explicit(&d->stat_uds_ns, dt, memory_order_relaxed);
@@ -1116,12 +1209,15 @@ static void maybe_log_stats(Device* d, uint64_t now) {
     uint64_t colors = atomic_exchange_explicit(&d->stat_color_pipes, 0, memory_order_relaxed);
     uint64_t wait = atomic_exchange_explicit(&d->stat_variant_wait_max_ns, 0, memory_order_relaxed);
     uint64_t driver = atomic_exchange_explicit(&d->stat_driver_max_ns, 0, memory_order_relaxed);
+    uint64_t tc = atomic_exchange_explicit(&d->stat_template_calls, 0, memory_order_relaxed);
+    uint64_t tw = atomic_exchange_explicit(&d->stat_template_writes, 0, memory_order_relaxed);
+    uint64_t tn = atomic_exchange_explicit(&d->stat_template_ns, 0, memory_order_relaxed);
     for (unsigned i = 0; i < 2; ++i) atomic_store_explicit(&d->slow_compiles[i], 0, memory_order_relaxed);
     say("60s stats: uds=%llu flushes/%llu writes (%.1f ms), submit=%llu (%.1f ms, max %.1f ms), "
         "variants=%llu (prewarm=%llu, %.1f ms, max %.1f ms), fb_cache=%llu hits/%llu misses, "
         "uds_skipped=%llu joined=%llu busy=%llu max=%.1f ms, draw_compile=%.1f ms max=%.1f ms, "
         "no_shader=%llu unknown=%llu retry=%llu recovered=%llu extra_checks=%llu late_recovered=%llu "
-        "color_pipes=%llu variant_wait_max=%.1fms driver_compile_max=%.1fms",
+        "color_pipes=%llu variant_wait_max=%.1fms driver_compile_max=%.1fms templates=%llu/%llu/%.1fms",
         (unsigned long long)uf, (unsigned long long)uw, (double)un / 1e6,
         (unsigned long long)sc, (double)sn / 1e6, (double)sm / 1e6,
         (unsigned long long)vc, (unsigned long long)vp, (double)vn / 1e6, (double)vm / 1e6,
@@ -1129,7 +1225,8 @@ static void maybe_log_stats(Device* d, uint64_t now) {
         (unsigned long long)join, (unsigned long long)busy, peak / 1e6, draw / 1e6, worst / 1e6,
         (unsigned long long)bypass, (unsigned long long)unknown, (unsigned long long)retries,
         (unsigned long long)recovered, (unsigned long long)extra, (unsigned long long)late,
-        (unsigned long long)colors, wait / 1e6, driver / 1e6);
+        (unsigned long long)colors, wait / 1e6, driver / 1e6,
+        (unsigned long long)tc, (unsigned long long)tw, tn / 1e6);
 }
 
 static VkResult VKAPI_CALL CreateSemaphore(VkDevice dev, const VkSemaphoreCreateInfo* info,
@@ -4714,7 +4811,7 @@ static const Entry device_entries[] = {
     E(CmdPipelineBarrier2), {"vkCmdPipelineBarrier2KHR", (PFN_vkVoidFunction)CmdPipelineBarrier2},
     E(CmdWriteTimestamp2), {"vkCmdWriteTimestamp2KHR", (PFN_vkVoidFunction)CmdWriteTimestamp2},
     E(QueueSubmit), E(QueueSubmit2), {"vkQueueSubmit2KHR", (PFN_vkVoidFunction)QueueSubmit2},
-    E(AllocateDescriptorSets), E(CreateSemaphore), E(DestroySemaphore),
+    E(AllocateDescriptorSets), E(DestroyDescriptorSetLayout), E(CreateSemaphore), E(DestroySemaphore),
     E(DestroySampler), E(DestroyDescriptorPool), E(ResetDescriptorPool), E(FreeDescriptorSets),
     E(SignalSemaphore), {"vkSignalSemaphoreKHR", (PFN_vkVoidFunction)SignalSemaphore},
     E(CmdCopyImage), E(CmdBlitImage), E(CmdCopyBufferToImage), E(CmdCopyImageToBuffer),
@@ -4998,6 +5095,10 @@ static VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const VkDeviceCreat
     d->pipe_cache_lock_init = 1;
     atomic_init(&d->pipe_cache_dirty, 0);
     d->coalesce_uds = p->coalesce_uds;
+    // Vulkan forbids mutable bindings in descriptor update templates.
+    for (uint32_t i = 0; i < info->enabledExtensionCount; ++i)
+        if (!strcmp(info->ppEnabledExtensionNames[i], "VK_EXT_mutable_descriptor_type") ||
+            !strcmp(info->ppEnabledExtensionNames[i], "VK_VALVE_mutable_descriptor_type")) d->templates_off = 1;
     pthread_mutex_init(&d->uds_lock, NULL);
     atomic_init(&d->uds_pending, 0);
     atomic_init(&d->stat_last_log_ns, d->coalesce_uds ? adapt_now_ns() : 0);

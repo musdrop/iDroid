@@ -552,6 +552,43 @@ static void VKAPI_CALL write_array(VkDevice dev, uint32_t nw, const VkWriteDescr
     }
 }
 
+static VkDescriptorUpdateTemplateEntry ranges[UDS_TEMPLATE_MAX];
+static unsigned range_count, made_templates, destroyed_templates;
+static int fail_template;
+static VkResult VKAPI_CALL make_template(VkDevice dev, const VkDescriptorUpdateTemplateCreateInfo* ci,
+                                         const VkAllocationCallbacks* a, VkDescriptorUpdateTemplate* out) {
+    assert(H(ci->descriptorSetLayout) == 0x9812 && ci->descriptorUpdateEntryCount <= UDS_TEMPLATE_MAX);
+    assert(ci->templateType == VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET);
+    if (fail_template) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    assert(made_templates == destroyed_templates);
+    ++made_templates;
+    range_count = ci->descriptorUpdateEntryCount;
+    memcpy(ranges, ci->pDescriptorUpdateEntries, range_count * sizeof *ranges);
+    *out = (VkDescriptorUpdateTemplate)(uintptr_t)0x9813;
+    return VK_SUCCESS;
+}
+
+static void VKAPI_CALL use_template(VkDevice dev, VkDescriptorSet set, VkDescriptorUpdateTemplate update,
+                                    const void* data) {
+    assert(H(update) == 0x9813 && H(set) == 0x9822);
+    for (unsigned i = 0; i < range_count; ++i) {
+        VkDescriptorUpdateTemplateEntry e = ranges[i];
+        assert(!e.dstBinding && e.stride == sizeof(VkDescriptorImageInfo));
+        VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, e.dstBinding,
+            e.dstArrayElement, e.descriptorCount, e.descriptorType, (const void*)((const char*)data + e.offset)};
+        write_array(dev, 1, &w, 0, NULL);
+    }
+}
+
+static void VKAPI_CALL drop_template(VkDevice dev, VkDescriptorUpdateTemplate update, const VkAllocationCallbacks* a) {
+    assert(H(update) == 0x9813 && made_templates == destroyed_templates + 1);
+    ++destroyed_templates;
+}
+
+static void VKAPI_CALL drop_layout(VkDevice dev, VkDescriptorSetLayout layout, const VkAllocationCallbacks* a) {
+    assert(H(layout) == 0x9812 && made_templates == destroyed_templates);
+}
+
 static void sparse_images(Device* d, VkDescriptorSet set, unsigned n, unsigned step, uintptr_t base,
                           unsigned expected, unsigned slots) {
     image_writes = image_slots = counter_reads = 0;
@@ -583,6 +620,8 @@ static void bindless_images(void) {
     map_put(&queues, H(other), &d);
     VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL,
                                       (VkDescriptorPool)(uintptr_t)0x9811, 1};
+    VkDescriptorSetLayout layout = (VkDescriptorSetLayout)(uintptr_t)0x9812;
+    ai.pSetLayouts = &layout;
     VkDescriptorSet set;
     assert(AllocateDescriptorSets(d.handle, &ai, &set) == VK_SUCCESS);
     VkDescriptorImageInfo* fill = calloc(65536, sizeof *fill);
@@ -736,6 +775,45 @@ static void bindless_images(void) {
     assert(AllocateDescriptorSets(d.handle, &ai, &set) == VK_SUCCESS);
     UpdateDescriptorSets(d.handle, 1, &init, 0, NULL);
     assert(mirror_set(&d, set)->arrays[0]);
+    d.CreateDescriptorUpdateTemplate = make_template;
+    d.UpdateDescriptorSetWithTemplate = use_template;
+    d.DestroyDescriptorUpdateTemplate = drop_template;
+    d.DestroyDescriptorSetLayout = drop_layout;
+    for (unsigned j = 0; j < UDS_SAMPLES; ++j) {
+        record_uds_trial(&d.trials[0], 0, 2, 1000);
+        record_uds_trial(&d.trials[0], 0, 2, j < 3 ? 20000 : 300);
+        record_uds_trial(&d.trials[1], 1, 3, 1000);
+        record_uds_trial(&d.trials[1], 1, 3, 950);
+    }
+    assert(d.trials[0].use_template && !d.trials[1].use_template);
+    assert(array_progress(&d) == UDS_UNKNOWN);
+    sparse_images(&d, set, 2, 65535, 2100, 2, 2);
+    sparse_images(&d, set, 3, 500, 2200, 3, 3);
+    sparse_images(&d, set, 8, 4, 2300, 8, 8);
+    sparse_images(&d, set, 128, 4, 2400, 128, 128);
+    sparse_images(&d, set, 129, 4, 2600, 129, 129);
+    assert(made_templates == 2 && destroyed_templates == 2 && d.stat_template_writes == 130);
+    assert(observed[1].imageView == fill[1].imageView);
+    VkDescriptorImageInfo pair[] = {mid, fill[1]};
+    VkWriteDescriptorSet parts[] = {init, init};
+    for (unsigned j = 0; j < 2; ++j) {
+        parts[j].dstArrayElement = 20 + 8 * j;
+        parts[j].descriptorCount = 2;
+        parts[j].pImageInfo = pair;
+    }
+    pair[1].imageView = (VkImageView)(uintptr_t)9000;
+    UpdateDescriptorSets(d.handle, 2, parts, 0, NULL);
+    flush_uds(&d);
+    assert(made_templates == 3 && ranges[1].offset == 2 * sizeof *pair);
+    assert(observed[29].imageView == pair[1].imageView && observed[20].imageView == mid.imageView);
+    fail_template = 1;
+    sparse_images(&d, set, 2, 4, 2800, 2, 2);
+    assert(d.templates_off && made_templates == 3);
+    d.templates_off = fail_template = 0;
+    DestroyDescriptorSetLayout(d.handle, layout, NULL);
+    sparse_images(&d, set, 2, 4, 2900, 2, 2);
+    assert(made_templates == 3 && destroyed_templates == 3);
+    puts("Vulkan adapter: sparse templates, timing selection, layout retirement and fallback passed");
     assert(ResetDescriptorPool(d.handle, ai.descriptorPool, 0) == VK_SUCCESS);
     assert(!mirror_set(&d, set));
     DestroySemaphore(d.handle, sig.semaphore, NULL);
