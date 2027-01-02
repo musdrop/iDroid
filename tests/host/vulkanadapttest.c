@@ -733,6 +733,15 @@ static void bindless_images(void) {
 
 static unsigned mock_pc_merges, mock_pc_get_calls;
 static VkResult merge_result;
+static int finish_during_merge;
+static void* concurrent_cache_user(void* arg) {
+    Device* d = arg;
+    assert(!pthread_rwlock_tryrdlock(&d->pipe_cache_rwlock));
+    assert(pthread_mutex_trylock(&d->pipe_export_lock) != 0);
+    pthread_rwlock_unlock(&d->pipe_cache_rwlock);
+    atomic_store_explicit(&d->pipe_cache_dirty, 1, memory_order_release);
+    return NULL;
+}
 static VkPipelineCache mock_last_merge_dst, mock_last_merge_src;
 static VkResult VKAPI_CALL mock_create_pc(VkDevice dev, const VkPipelineCacheCreateInfo* info,
                                           const VkAllocationCallbacks* alloc, VkPipelineCache* out) {
@@ -742,8 +751,15 @@ static VkResult VKAPI_CALL mock_create_pc(VkDevice dev, const VkPipelineCacheCre
 }
 static VkResult VKAPI_CALL mock_merge_pc(VkDevice dev, VkPipelineCache dst, uint32_t n,
                                          const VkPipelineCache* srcs) {
-    (void)dev;
     assert(n == 1 && srcs != NULL);
+    if (finish_during_merge) {
+        Device* d = device_of(dev);
+        assert(srcs[0] == d->pipe_cache && !d->pipe_cache_dirty);
+        pthread_t thread;
+        assert(!pthread_create(&thread, NULL, concurrent_cache_user, d));
+        assert(!pthread_join(thread, NULL));
+        finish_during_merge = 0;
+    }
     mock_pc_merges++;
     mock_last_merge_dst = dst;
     mock_last_merge_src = srcs[0];
@@ -1626,6 +1642,7 @@ int main(void) {
                      .CreateGraphicsPipelines = mock_create_gfx_pipes,
                      .DestroyPipeline = mock_destroy_pipe};
         pthread_rwlock_init(&md.pipe_cache_rwlock, NULL);
+        pthread_mutex_init(&md.pipe_export_lock, NULL);
         md.pipe_cache_lock_init = 1;
         atomic_init(&md.pipe_cache_dirty, 0);
         map_put(&devices, H(md.handle), &md);
@@ -1722,8 +1739,16 @@ int main(void) {
         assert(GetPipelineCacheData(md.handle, caller_cache, &sz, NULL) == VK_SUCCESS);
         assert(!md.pipe_cache_dirty && mock_pc_merges == 4);
 
+        md.pipe_cache_dirty = finish_during_merge = 1;
+        assert(GetPipelineCacheData(md.handle, caller_cache, &sz, NULL) == VK_SUCCESS);
+        assert(md.pipe_cache_dirty && mock_pc_merges == 5);
+        assert(GetPipelineCacheData(md.handle, caller_cache, &sz, NULL) == VK_SUCCESS);
+        assert(!md.pipe_cache_dirty && mock_pc_merges == 6);
+        puts("Vulkan adapter: concurrent prewarm during cache export passed");
+
         DestroyPipeline(md.handle, pipe, NULL);
         map_take(&devices, H(md.handle));
+        pthread_mutex_destroy(&md.pipe_export_lock);
         pthread_rwlock_destroy(&md.pipe_cache_rwlock);
         puts("Vulkan adapter: pipeline cache persistence and Maleoon pre-warming passed");
     }

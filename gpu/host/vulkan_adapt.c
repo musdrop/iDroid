@@ -376,6 +376,7 @@ typedef struct Device {
     VkPipelineCache pipe_cache;  // shared cache for deferred extended-dynamic-state variants
     int pipe_cache_lock_init;
     pthread_rwlock_t pipe_cache_rwlock;
+    pthread_mutex_t pipe_export_lock;
     _Atomic uint32_t pipe_cache_dirty;
     int coalesce_uds;            // Maleoon 910: defer & merge small image/sampler UDS writes
     pthread_mutex_t uds_lock;
@@ -2388,16 +2389,28 @@ static VkResult VKAPI_CALL CreatePipelineCache(VkDevice dev,
 static VkResult VKAPI_CALL GetPipelineCacheData(VkDevice dev, VkPipelineCache cache,
                                                 size_t* pDataSize, void* pData) {
     Device* d = device_of(dev);
-    if (d->pipe_cache && d->MergePipelineCaches && cache && cache != d->pipe_cache &&
-        atomic_load_explicit(&d->pipe_cache_dirty, memory_order_acquire)) {
-        if (d->pipe_cache_lock_init) pthread_rwlock_wrlock(&d->pipe_cache_rwlock);
-        if (atomic_load_explicit(&d->pipe_cache_dirty, memory_order_relaxed) &&
-            d->MergePipelineCaches(dev, cache, 1, &d->pipe_cache) == VK_SUCCESS) {
-            atomic_store_explicit(&d->pipe_cache_dirty, 0, memory_order_release);
+    if (!d->pipe_cache || !d->MergePipelineCaches || !cache || cache == d->pipe_cache)
+        return d->GetPipelineCacheData(dev, cache, pDataSize, pData);
+
+    // The runtime owns the destination exclusively for this snapshot. Serialize
+    // exports through the readback too. Our default-flags cache is only a source
+    // here (vkMergePipelineCaches), so a slow Maleoon prewarm can keep using it.
+    // Imports still take the write lock because they modify it as a destination.
+    if (d->pipe_cache_lock_init) pthread_mutex_lock(&d->pipe_export_lock);
+    if (atomic_load_explicit(&d->pipe_cache_dirty, memory_order_acquire)) {
+        if (d->pipe_cache_lock_init) {
+            if (d->coalesce_uds) pthread_rwlock_rdlock(&d->pipe_cache_rwlock);
+            else pthread_rwlock_wrlock(&d->pipe_cache_rwlock);
         }
+        // Clear before the merge so a concurrent completion stays dirty.
+        atomic_exchange_explicit(&d->pipe_cache_dirty, 0, memory_order_acq_rel);
+        if (d->MergePipelineCaches(dev, cache, 1, &d->pipe_cache) != VK_SUCCESS)
+            atomic_store_explicit(&d->pipe_cache_dirty, 1, memory_order_release);
         if (d->pipe_cache_lock_init) pthread_rwlock_unlock(&d->pipe_cache_rwlock);
     }
-    return d->GetPipelineCacheData(dev, cache, pDataSize, pData);
+    VkResult r = d->GetPipelineCacheData(dev, cache, pDataSize, pData);
+    if (d->pipe_cache_lock_init) pthread_mutex_unlock(&d->pipe_export_lock);
+    return r;
 }
 
 static VkResult VKAPI_CALL CreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache,
@@ -4918,6 +4931,7 @@ static VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const VkDeviceCreat
         d->CreatePipelineCache(*out, &pcci, NULL, &d->pipe_cache);
     }
     pthread_rwlock_init(&d->pipe_cache_rwlock, NULL);
+    pthread_mutex_init(&d->pipe_export_lock, NULL);
     d->pipe_cache_lock_init = 1;
     atomic_init(&d->pipe_cache_dirty, 0);
     d->coalesce_uds = p->coalesce_uds;
