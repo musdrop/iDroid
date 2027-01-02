@@ -3,38 +3,29 @@ From: musdrop <musdrop@users.noreply.github.com>
 Date: Sat, 2 Jan 2027 17:34:27 +0800
 Subject: [PATCH] Runtime: compact Set 1 texture arrays on Huawei Maleoon
 
-On Huawei Maleoon 910 (vendor_id 0x19e5), vkUpdateDescriptorSets flushes the
-entire Set 1 descriptor set on every write. With the default 421,313-slot Set 1
-(135,168 sampled, 131,072 storage, 24,000 samplers, 131,072 texel buffers), a
-single sampled-image update takes ~900 us (p90 1.45 ms), consuming ~12 s out of
-every 60 s on m2v-submit during macOS native UI animation even though peak live
-desktop textures stay around ~1,228.
+On the measured Maleoon driver, updating set 1 consumed about 12 seconds
+per minute during macOS animation. Limit compaction to that driver with
+occupancy enabled. Keep 20,480 indices, including zero, the guest's full
+1..=16,320 reservation and 4,159 platform indices. Live texture counts
+alone cannot predict the size of the reservation.
 
-Introduce per-device ArraySizing in arrays.rs and select ArraySizing::MALEOON
-(8,192 textures, 2,048 storage level elements, up to 256 sampled fetch-tail
-slots; 67,265 total descriptors) on vendor_id 0x19e5 while keeping the full
-65,536-slot layout unchanged on every other GPU. Publish the narrowed texture
-index cap via IndexClass::Texture::range() once the Maleoon device opens, align
-second-element offsets in arrays.rs/texture.rs/render_encoder.rs with
-Arrays::textures(), and route compact fetch-tail occupancy bits into the main
-occupancy bitsets below 131,072/65,536 so shader occupancy_live() matches
-bit-for-bit.
+Use the layout stride for second elements, 2,048 storage level elements
+and up to 256 sampled fetch-tail entries. Compact tails use main occupancy
+words. Cover the exact startup grant, both ends, overlap and platform
+placement in the layout test. Log the effective size at startup.
 
-Measured on Huawei MRO-W00 (Maleoon 910): single sampled-image
-vkUpdateDescriptorSets drops from 901.6 us (p90 1,445.3 us) to 41.7 us
-(p90 42.2 us), a 21.6x speedup.
-
+Conformance: none, host: reims-vgpu guest reservation.
 Upstream-Status: Inappropriate [device workaround]
 Signed-off-by: musdrop <musdrop@users.noreply.github.com>
 ---
- crates/metal2vulkan-runtime/src/arrays.rs     | 312 +++++++++++++++---
- crates/metal2vulkan-runtime/src/device.rs     |  17 +-
+ crates/metal2vulkan-runtime/src/arrays.rs     | 321 +++++++++++++++---
+ crates/metal2vulkan-runtime/src/device.rs     |  23 +-
  .../src/render_encoder.rs                     |   2 +-
  crates/metal2vulkan-runtime/src/texture.rs    |   6 +-
- 4 files changed, 277 insertions(+), 60 deletions(-)
+ 4 files changed, 291 insertions(+), 61 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
-index 1635dad5a845bd9f9bcbd4e73c217c56e7830d95..7bab952220e196d00988e5d7bbd6d41a6d90f4b4 100644
+index 1635dad5a845bd9f9bcbd4e73c217c56e7830d95..c597b3228abe2a19ec34ef9b3f7571d3725649bf 100644
 --- a/crates/metal2vulkan-runtime/src/arrays.rs
 +++ b/crates/metal2vulkan-runtime/src/arrays.rs
 @@ -48,8 +48,8 @@ use crate::counters::{Counters, Gauge, Metric, Part};
@@ -57,7 +48,7 @@ index 1635dad5a845bd9f9bcbd4e73c217c56e7830d95..7bab952220e196d00988e5d7bbd6d41a
  use std::sync::Mutex;
  
  /// A sampled element's view and the layout its image is in whenever work samples it.
-@@ -98,6 +98,63 @@ pub(crate) const SAMPLED_NULL: u32 = TEXTURES;
+@@ -98,6 +98,62 @@ pub(crate) const SAMPLED_NULL: u32 = TEXTURES;
  pub(crate) const STORAGE_NULL: u32 = TEXTURES + LEVEL_ELEMENTS - 1;
  pub(crate) const PLANE_NULL: u32 = 0;
  
@@ -86,11 +77,10 @@ index 1635dad5a845bd9f9bcbd4e73c217c56e7830d95..7bab952220e196d00988e5d7bbd6d41a
 +        levels: LEVEL_ELEMENTS,
 +    };
 +
-+    /// Compact bindless sizing for Huawei Maleoon 910: cuts set 1 from 421,313 to 67,265
-+    /// descriptors (~21x faster `vkUpdateDescriptorSets`) while keeping 6.7x headroom above
-+    /// peak macOS desktop texture counts (~1,228).
++    /// Index zero stays null. The guest reserves 1..=16_320 before the platform takes
++    /// its own indices from the high end, leaving 4,159 for platform-owned textures.
 +    pub(crate) const MALEOON: ArraySizing = ArraySizing {
-+        textures: 8_192,
++        textures: 20_480,
 +        levels: 2_048,
 +    };
 +
@@ -121,6 +111,16 @@ index 1635dad5a845bd9f9bcbd4e73c217c56e7830d95..7bab952220e196d00988e5d7bbd6d41a
  /// The element list of an index's every element at its array's default.
  const DEFAULTS: [(usize, Option<vk::Sampler>); SAMPLER_ARRAYS as usize] =
      [(0, None), (1, None), (2, None)];
+@@ -138,7 +194,8 @@ pub(crate) const BINDINGS: [(u32, vk::DescriptorType, u32); 7] = [
+ #[non_exhaustive]
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+ pub enum IndexClass {
+-    /// A texture of any usage shaders reach: 1 to 65,535, one index valid in both the
++    /// A texture of any usage shaders reach: from 1 to the end of the device's grant range
++    /// (at most 65,535 inclusive), one index valid in both the
+     /// sampled-texture and the storage-texture array, and in both texel-buffer arrays. A texture
+     /// shaders write through a storage view takes the element of both texture arrays at its
+     /// index; any other takes the sampled-texture array's alone, and its storage element stays
 @@ -154,7 +211,7 @@ impl IndexClass {
      /// The indices the class's grants are taken from.
      pub fn range(self) -> Range<u32> {
@@ -604,7 +604,7 @@ index 1635dad5a845bd9f9bcbd4e73c217c56e7830d95..7bab952220e196d00988e5d7bbd6d41a
      let occ_info = fallback.map(|f| {
          [vk::DescriptorBufferInfo::default()
              .buffer(f.occupancy_buffer)
-@@ -2649,4 +2819,36 @@ mod occupancy_tests {
+@@ -2649,4 +2819,43 @@ mod occupancy_tests {
          // Neighboring second-plane main range remains untouched.
          assert_eq!(occ.words[OCCUPANCY_SECOND_PLANE_WORD_BASE as usize], 0);
      }
@@ -613,19 +613,26 @@ index 1635dad5a845bd9f9bcbd4e73c217c56e7830d95..7bab952220e196d00988e5d7bbd6d41a
 +    fn maleoon_compact_array_sizing_and_occupancy_mapping() {
 +        let sizing = ArraySizing::MALEOON;
 +        let counts = layout_counts_sized(sizing, 256);
-+        assert_eq!(counts[SAMPLED_BINDING as usize], 2 * 8_192 + 256);
-+        assert_eq!(counts[STORAGE_BINDING as usize], 8_192 + 2_048);
-+        assert_eq!(counts[UNIFORM_TEXELS_BINDING as usize], 8_192);
-+        assert_eq!(counts[STORAGE_TEXELS_BINDING as usize], 8_192);
++        assert_eq!(counts[SAMPLED_BINDING as usize], 2 * 20_480 + 256);
++        assert_eq!(counts[STORAGE_BINDING as usize], 20_480 + 2_048);
++        assert_eq!(counts[UNIFORM_TEXELS_BINDING as usize], 20_480);
++        assert_eq!(counts[STORAGE_TEXELS_BINDING as usize], 20_480);
 +        assert_eq!(counts[FIRST_SAMPLER_BINDING as usize], SAMPLER_ELEMENTS);
 +
 +        let mut runs = LevelRuns::new_sized(sizing);
 +        let r0 = runs.take(15).expect("16-run");
-+        assert_eq!(r0, 8_192);
++        assert_eq!(r0, sizing.textures);
 +        runs.give(r0, 15);
 +        let mut grants = Grants::new_sized(sizing);
-+        assert!(grants.grant(IndexClass::Texture, 8_191, 1).is_ok());
-+        assert!(grants.grant(IndexClass::Texture, 8_192, 1).is_err());
++        let class = IndexClass::Texture;
++        assert!(grants.grant(class, 1, 16_320).is_ok());
++        assert!(grants.place(class, 1).is_ok());
++        assert!(grants.place(class, 16_320).is_ok());
++        assert!(grants.grant(class, 16_320, 1).is_err());
++        assert!(grants.grant(class, 16_321, 4_159).is_ok());
++        assert!(grants.place(class, sizing.textures - 1).is_ok());
++        assert!(grants.grant(class, sizing.textures, 1).is_err());
++        assert!(grants.grant(class, 0, 1).is_err());
 +
 +        // Compact fetch-tail indices sit below 131_072 and map into the main occupancy bitsets.
 +        let mut occ = Occupancy::new();
@@ -642,19 +649,22 @@ index 1635dad5a845bd9f9bcbd4e73c217c56e7830d95..7bab952220e196d00988e5d7bbd6d41a
 +    }
  }
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index c034d3819513009390951f7e0bf003bf29ff8c81..584f5663ae9716a1de6be20009dc655bc3c9441e 100644
+index c034d3819513009390951f7e0bf003bf29ff8c81..30c4d6da56d71bb66953b30e00b541b34dddb2f1 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -1008,6 +1008,16 @@ impl Device {
+@@ -1008,6 +1008,19 @@ impl Device {
              inputs,
              occupancy,
          );
-+        let array_sizing = if properties.vendor_id == 0x19e5 {
++        // Only compact layouts with an occupancy map: heap handles can address the
++        // full identity domain, so a native null descriptor alone is insufficient.
++        let compact = occupancy && properties.vendor_id == 0x19e5 && driver_version == 0x1708_40ad;
++        let array_sizing = if compact {
 +            crate::arrays::ArraySizing::MALEOON
 +        } else {
 +            crate::arrays::ArraySizing::DEFAULT
 +        };
-+        let fetch_elements = if properties.vendor_id == 0x19e5 {
++        let fetch_elements = if compact {
 +            fetch_elements.min(256)
 +        } else {
 +            fetch_elements
@@ -662,7 +672,7 @@ index c034d3819513009390951f7e0bf003bf29ff8c81..584f5663ae9716a1de6be20009dc655b
          #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
          let fetch_elements = match options.fetch_elements_cap {
              Some(cap) => fetch_elements.min(cap),
-@@ -1028,6 +1038,7 @@ impl Device {
+@@ -1028,6 +1041,7 @@ impl Device {
                  atom,
                  &counters,
                  (window, buffers, planes, inputs, fetch_elements),
@@ -670,15 +680,18 @@ index c034d3819513009390951f7e0bf003bf29ff8c81..584f5663ae9716a1de6be20009dc655b
              )
          };
          let (memory_types, exports, done, mut arrays, layouts) = match made {
-@@ -1040,6 +1051,7 @@ impl Device {
-         };
+@@ -1041,6 +1055,10 @@ impl Device {
          if properties.vendor_id == 0x19e5 {
              arrays.set_skip_null_tail(true);
-+            crate::arrays::set_texture_cap(array_sizing.textures);
          }
++        crate::arrays::set_texture_cap(array_sizing.textures);
++        if compact {
++            eprintln!("metal2vulkan: compact set 1: {array_sizing:?}, fetch cap {fetch_elements}");
++        }
  
          let (layout, planes_layout, inputs_layout, kernel_layouts) = layouts;
-@@ -2494,6 +2506,7 @@ unsafe fn objects(
+ 
+@@ -2494,6 +2512,7 @@ unsafe fn objects(
      non_coherent_atom: u64,
      counters: &Counters,
      (window, buffers, planes, inputs, fetch_elements): (u32, u32, bool, u32, u32),
@@ -686,7 +699,7 @@ index c034d3819513009390951f7e0bf003bf29ff8c81..584f5663ae9716a1de6be20009dc655b
  ) -> Result<(floor::MemoryTypes, Exports, Done, Arrays, Layouts), Error> {
      // SAFETY: the caller's contract.
      let memory_types =
-@@ -2518,7 +2531,9 @@ unsafe fn objects(
+@@ -2518,7 +2537,9 @@ unsafe fn objects(
          let args = (buffers, planes, inputs, fetch_elements);
          let null_fallback = (capabilities.features.robustness2.null_descriptor != vk::TRUE)
              .then_some((&capabilities.memory, capabilities.queue_family, queue));

@@ -828,6 +828,27 @@ static void bindless_images(void) {
     puts("Vulkan adapter: sparse templates, timing selection, layout retirement and fallback passed");
     assert(ResetDescriptorPool(d.handle, ai.descriptorPool, 0) == VK_SUCCESS);
     assert(!mirror_set(&d, set) && !d.uds_count);
+    // The compact layout must mirror both bindings through their final element.
+    assert(AllocateDescriptorSets(d.handle, &ai, &set) == VK_SUCCESS);
+    UdsSet* compact = mirror_set(&d, set);
+    assert(compact);
+    for (unsigned binding = 0; binding < 2; ++binding) {
+        uint32_t n = binding ? 20480 + 2048 : 2 * 20480 + 256;
+        VkDescriptorType type = binding ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, binding, 0, n, type, fill};
+        mirror_direct(&d, &w);
+        assert(compact->arrays[binding] && compact->arrays[binding]->count == n);
+        w.descriptorCount = 1;
+        w.pImageInfo = &mid;
+        w.dstArrayElement = n - 1;
+        mirror_direct(&d, &w);
+        assert(compact->arrays[binding]->slots[n - 1].view == mid.imageView);
+        w.dstArrayElement = n;
+        mirror_direct(&d, &w);
+        assert(!compact->arrays[binding]);
+    }
+    assert(ResetDescriptorPool(d.handle, ai.descriptorPool, 0) == VK_SUCCESS);
+    puts("Vulkan adapter: compact sampled and storage mirror bounds passed");
     DestroySemaphore(d.handle, sig.semaphore, NULL);
     map_take(&queues, H(other));
     map_take(&queues, H(q));

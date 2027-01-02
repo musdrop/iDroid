@@ -31,10 +31,10 @@ Signed-off-by: musdrop <musdrop@users.noreply.github.com>
 ---
  crates/metal2vulkan-runtime/src/coherence.rs | 154 +++++-
  crates/metal2vulkan-runtime/src/device.rs    |  17 +
- crates/metal2vulkan-runtime/src/export.rs    | 537 ++++++++++++++++++-
+ crates/metal2vulkan-runtime/src/export.rs    | 543 ++++++++++++++++++-
  crates/metal2vulkan-runtime/src/memory.rs    | 177 +++++-
  crates/metal2vulkan/src/cache/mod.rs         |   2 +-
- 5 files changed, 873 insertions(+), 14 deletions(-)
+ 5 files changed, 877 insertions(+), 16 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
 index a92daa25b9d02a3f70ae867fafb495dc07b00b22..af50c62f41f20b65e65dda24662e4a553c70f77d 100644
@@ -254,7 +254,7 @@ index a92daa25b9d02a3f70ae867fafb495dc07b00b22..af50c62f41f20b65e65dda24662e4a55
 +    }
  }
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 584f5663ae9716a1de6be20009dc655bc3c9441e..b4554be92bf3889d9e5dfa094f89c5a11cbce445 100644
+index 30c4d6da56d71bb66953b30e00b541b34dddb2f1..6ecac9474ef348c1058ba7338094a895dc7ac87b 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -935,6 +935,20 @@ impl Device {
@@ -278,7 +278,7 @@ index 584f5663ae9716a1de6be20009dc655bc3c9441e..b4554be92bf3889d9e5dfa094f89c5a1
          let mut info = vk::DeviceCreateInfo::default()
              .queue_create_infos(std::slice::from_ref(&queue_info))
              .enabled_extension_names(&pointers)
-@@ -1039,6 +1053,7 @@ impl Device {
+@@ -1042,6 +1056,7 @@ impl Device {
                  &counters,
                  (window, buffers, planes, inputs, fetch_elements),
                  array_sizing,
@@ -286,7 +286,7 @@ index 584f5663ae9716a1de6be20009dc655bc3c9441e..b4554be92bf3889d9e5dfa094f89c5a1
              )
          };
          let (memory_types, exports, done, mut arrays, layouts) = match made {
-@@ -2507,6 +2522,7 @@ unsafe fn objects(
+@@ -2513,6 +2528,7 @@ unsafe fn objects(
      counters: &Counters,
      (window, buffers, planes, inputs, fetch_elements): (u32, u32, bool, u32, u32),
      array_sizing: crate::arrays::ArraySizing,
@@ -294,7 +294,7 @@ index 584f5663ae9716a1de6be20009dc655bc3c9441e..b4554be92bf3889d9e5dfa094f89c5a1
  ) -> Result<(floor::MemoryTypes, Exports, Done, Arrays, Layouts), Error> {
      // SAFETY: the caller's contract.
      let memory_types =
-@@ -2523,6 +2539,7 @@ unsafe fn objects(
+@@ -2529,6 +2545,7 @@ unsafe fn objects(
              &capabilities.extensions,
              non_coherent_atom,
              memory_types.shared,
@@ -303,7 +303,7 @@ index 584f5663ae9716a1de6be20009dc655bc3c9441e..b4554be92bf3889d9e5dfa094f89c5a1
      }?;
      // SAFETY: the device is live.
 diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-runtime/src/export.rs
-index 44da5d28bb2fe696a6fe46979edbe826efcbefd1..af19df4e351573405315a954de864d221e7857c1 100644
+index 44da5d28bb2fe696a6fe46979edbe826efcbefd1..28e0a22e22cb0778ccaa4d658ff98b8653e118d4 100644
 --- a/crates/metal2vulkan-runtime/src/export.rs
 +++ b/crates/metal2vulkan-runtime/src/export.rs
 @@ -110,17 +110,271 @@ pub(crate) enum SharedDmaBuf {
@@ -731,7 +731,22 @@ index 44da5d28bb2fe696a6fe46979edbe826efcbefd1..af19df4e351573405315a954de864d22
      /// Whether the device exports `handle`.
      pub(crate) fn offers(&self, handle: ExportHandle) -> bool {
          let at = ExportHandle::ALL.iter().position(|&h| h == handle);
-@@ -765,6 +1120,7 @@ unsafe fn probe_dma_heap_gpu_roundtrip(
+@@ -306,10 +661,12 @@ impl Exports {
+     /// Opts this device into backing `MemoryClass::Shared` pool allocations with `DMA_BUF` fds.
+     /// Returns `true` when the startup probe passed and the pool `DMA_BUF` mode is now enabled.
+     pub(crate) fn enable_shared_dmabuf(&self) -> bool {
+-        if self.shared_dmabuf.is_none() {
++        let Some(mode) = self.shared_dmabuf else {
+             return false;
++        };
++        if !self.shared_dmabuf_enabled.swap(true, Ordering::AcqRel) {
++            eprintln!("metal2vulkan: shared dma-buf enabled: {mode:?}");
+         }
+-        self.shared_dmabuf_enabled.store(true, Ordering::Release);
+         true
+     }
+ 
+@@ -765,6 +1122,7 @@ unsafe fn probe_dma_heap_gpu_roundtrip(
      mapped: *mut std::ffi::c_void,
      total_len: u64,
      shared_coherent: bool,
@@ -739,7 +754,7 @@ index 44da5d28bb2fe696a6fe46979edbe826efcbefd1..af19df4e351573405315a954de864d22
  ) -> ProbeSync {
      const SUB_OFF: u64 = 32 << 10;
      const SUB_WORDS: usize = 1024;
-@@ -818,7 +1174,8 @@ unsafe fn probe_dma_heap_gpu_roundtrip(
+@@ -818,7 +1176,8 @@ unsafe fn probe_dma_heap_gpu_roundtrip(
                          unsafe {
                              std::sync::atomic::AtomicU32::from_ptr(m_lo.add(i))
                                  .store(PAT_LO + i as u32, std::sync::atomic::Ordering::SeqCst);
@@ -749,7 +764,7 @@ index 44da5d28bb2fe696a6fe46979edbe826efcbefd1..af19df4e351573405315a954de864d22
                                  .store(PAT_HI + i as u32, std::sync::atomic::Ordering::SeqCst);
                          }
                      }
-@@ -826,8 +1183,13 @@ unsafe fn probe_dma_heap_gpu_roundtrip(
+@@ -826,8 +1185,13 @@ unsafe fn probe_dma_heap_gpu_roundtrip(
                          probe_flush_range(memory, 0, SUB_BYTES, total_len, non_coherent_atom),
                          probe_flush_range(memory, SUB_OFF, SUB_BYTES, total_len, non_coherent_atom),
                      ];
@@ -765,7 +780,7 @@ index 44da5d28bb2fe696a6fe46979edbe826efcbefd1..af19df4e351573405315a954de864d22
                      let begin = vk::CommandBufferBeginInfo::default()
                          .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
                      let copies = [
-@@ -886,9 +1248,22 @@ unsafe fn probe_dma_heap_gpu_roundtrip(
+@@ -886,9 +1250,22 @@ unsafe fn probe_dma_heap_gpu_roundtrip(
                                      let sinval = stage_coherent
                                          || unsafe { device.invalidate_mapped_memory_ranges(&srange) }
                                              .is_ok();
@@ -791,7 +806,7 @@ index 44da5d28bb2fe696a6fe46979edbe826efcbefd1..af19df4e351573405315a954de864d22
                                      let ok = sinval
                                          && inval
                                          && (0..SUB_WORDS).all(|i| unsafe {
-@@ -1058,6 +1433,142 @@ unsafe fn probe_dma_heap_shared_dmabuf(
+@@ -1058,6 +1435,142 @@ unsafe fn probe_dma_heap_shared_dmabuf(
                              mapped,
                              PROBE_LEN,
                              shared_coherent,
@@ -934,7 +949,7 @@ index 44da5d28bb2fe696a6fe46979edbe826efcbefd1..af19df4e351573405315a954de864d22
                          )
                      } {
                          ProbeSync::Done(coherent) => ok = coherent,
-@@ -1096,6 +1607,14 @@ mod shared_dmabuf_tests {
+@@ -1096,6 +1609,14 @@ mod shared_dmabuf_tests {
      fn shared_dmabuf_reports_memory_type() {
          assert_eq!(SharedDmaBuf::Export(1).memory_type(), 1);
          assert_eq!(SharedDmaBuf::DmaHeapImport(2).memory_type(), 2);
@@ -1243,7 +1258,7 @@ index dd79f44d70c56a0e19497acc03fc9eb6dcd9d9c2..f0022399b76cdfae3f00bb42c8d4a4dd
                  memory_type: 0,
                  exported_dmabuf: false,
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 5188c23dd4ecd36aa33e0ef287e9cbdcb076a4a0..ad41a68749499d2747652f9fa416a9d42f2d7ae8 100644
+index 01d11764f38c0fa30c7dcf0d921ac5760cc8ec24..3f45f3245f7eab75580ef31767401b659162d937 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -90,7 +90,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 669;
