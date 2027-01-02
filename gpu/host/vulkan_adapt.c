@@ -408,6 +408,8 @@ typedef struct Device {
     _Atomic uint64_t stat_uds_skipped, stat_uds_joined, stat_uds_busy, stat_uds_max_ns;
     _Atomic uint64_t stat_no_shader, stat_uds_unknown, stat_uds_retries, stat_uds_recovered;
     _Atomic uint64_t stat_uds_extra_checks, stat_uds_late_recovered;
+    _Atomic uint64_t stat_waits, stat_ready, stat_pause_ns, stat_wait_joins;
+    unsigned uds_misses, uds_skip_wait;
     _Atomic uint64_t stat_template_calls, stat_template_writes, stat_template_ns;
     _Atomic uint64_t stat_pool_bypass, stat_wide_join, stat_wide_slots;
     _Atomic uint64_t stat_draw_compile_ns, stat_draw_compile_max_ns;
@@ -1070,9 +1072,80 @@ static void send_uds(Device* d, uint32_t nw, VkWriteDescriptorSet* writes) {
     atomic_max_u64(&d->stat_uds_max_ns, dt);
 }
 
+// On MRO each sparse update flushes a large set (~430 us per range). When
+// a previous submit is nearly done, let it finish instead of doing many
+// such flushes alongside its GPU work. Count only real changes separated
+// by holes in this initialized array. Unchanged requested slots are cheap
+// to bridge already, and invalidated views cannot be used for padding.
+static unsigned useful_holes(const PendingUds* p, uint32_t n, const UdsArray* a, uint32_t end, uint32_t room) {
+    unsigned holes = 0, unchanged = 0;
+    for (uint32_t i = 0; i < n && holes < 10; ++i) {
+        if (p[i].set != p->set || p[i].binding != p->binding || p[i].type != a->type ||
+            p[i].elem >= a->count || p[i].elem < end) break;
+        UdsSlot v = a->slots[p[i].elem];
+        if (v.view == p[i].info.imageView && v.layout == p[i].info.imageLayout) {
+            ++unchanged;
+            continue;
+        }
+        uint32_t gap = p[i].elem - end;
+        if (gap > UDS_GAP || gap > room) break;
+        if (gap > unchanged) {
+            for (uint32_t j = end; j < p[i].elem; ++j)
+                if (a->slots[j].layout == VK_IMAGE_LAYOUT_MAX_ENUM) return holes;
+            ++holes;
+        }
+        room -= gap;
+        end = p[i].elem + 1;
+        unchanged = 0;
+    }
+    return holes;
+}
+
+// Called with uds_lock after array_progress confirmed all the markers.
+// A queue may need a future submission, so never wait indefinitely. A
+// timeout leaves the exact-write path available and backs off the next
+// attempts. Only a fresh check of *every* counter can permit padding.
+static UdsProgress try_uds_idle(Device* d, unsigned holes) {
+    if (holes < 5 || !d->WaitSemaphores || d->extra_queues) return UDS_IN_FLIGHT;
+    if (d->uds_skip_wait) {
+        --d->uds_skip_wait;
+        return UDS_IN_FLIGHT;
+    }
+    VkSemaphore sem[8];
+    uint64_t values[8];
+    uint32_t n = 0;
+    for (unsigned i = 0; i < 8 && d->submitted[i].queue; ++i) {
+        const UdsQueue* q = &d->submitted[i];
+        if (!q->progress || q->submitting) return UDS_UNKNOWN;
+        uint32_t k = 0;
+        while (k < n && sem[k] != q->progress) ++k;
+        if (k == n) {
+            sem[n] = q->progress;
+            values[n++] = q->value;
+        } else if (values[k] < q->value) values[k] = q->value;
+    }
+    if (!n) return UDS_UNKNOWN;
+    VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, NULL, 0, n, sem, values};
+    const uint64_t start = adapt_now_ns();
+    const uint64_t budget = (holes < 10 ? holes : 10) * 140000ull;
+    VkResult r = d->WaitSemaphores(d->handle, &wi, budget);
+    uint64_t spent = adapt_now_ns() - start;
+    atomic_fetch_add_explicit(&d->stat_waits, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&d->stat_pause_ns, spent, memory_order_relaxed);
+    UdsProgress state = r == VK_SUCCESS ? array_progress(d) : r == VK_TIMEOUT ? UDS_IN_FLIGHT : UDS_UNKNOWN;
+    if (state == UDS_IDLE) atomic_fetch_add_explicit(&d->stat_ready, 1, memory_order_relaxed);
+    if (state == UDS_IDLE && spent <= budget + 250000) d->uds_misses = 0;
+    else {
+        if (d->uds_misses < 6) ++d->uds_misses;
+        d->uds_skip_wait = (1u << d->uds_misses) - 1;
+        if (state == UDS_UNKNOWN || spent > 4000000) d->uds_skip_wait = 256;
+    }
+    return state;
+}
+
 // Each prefix contains only requested slots while any queue may still be
-// reading the array. Never wait for a semaphore. Check again only after
-// useful driver work, and only with enough entries remaining to amortize it.
+// reading the array. Give a large sparse tail one bounded opportunity to
+// join after the first exact prefix. Other checks remain non-blocking.
 static uint32_t coalesce_pending_uds(Device* d, PendingUds* e, uint32_t n, VkDescriptorImageInfo* infos,
                                      uint32_t room, VkWriteDescriptorSet* writes) {
     if (!n) return 0;
@@ -1089,7 +1162,7 @@ static uint32_t coalesce_pending_uds(Device* d, PendingUds* e, uint32_t n, VkDes
     }
     uint32_t nw = 0, used = 0, skipped = 0, joined = 0, unchanged = 0;
     uint32_t wide = 0, wide_slots = 0;
-    int checked = 0;
+    int checked = 0, waited_idle = 0;
     unsigned prefixes = 0;
     UdsProgress progress = UDS_UNKNOWN;
     for (uint32_t i = 0; i < u; ++i) {
@@ -1117,6 +1190,11 @@ static uint32_t coalesce_pending_uds(Device* d, PendingUds* e, uint32_t n, VkDes
                 int requested = gap == unchanged;
                 if (!requested && !checked) {
                     progress = array_progress(d);
+                    if (progress == UDS_IN_FLIGHT && prefixes == 1 && !distant && u - i >= 5 && d->WaitSemaphores) {
+                        unsigned holes = useful_holes(p, u - i, a, p->elem - gap, free_slots);
+                        progress = try_uds_idle(d, holes);
+                        waited_idle = progress == UDS_IDLE;
+                    }
                     checked = 1;
                     if (prefixes > 1)
                         atomic_fetch_add_explicit(&d->stat_uds_extra_checks, 1, memory_order_relaxed);
@@ -1163,6 +1241,7 @@ static uint32_t coalesce_pending_uds(Device* d, PendingUds* e, uint32_t n, VkDes
     }
     atomic_fetch_add_explicit(&d->stat_uds_skipped, skipped, memory_order_relaxed);
     atomic_fetch_add_explicit(&d->stat_uds_joined, joined, memory_order_relaxed);
+    if (waited_idle) atomic_fetch_add_explicit(&d->stat_wait_joins, joined, memory_order_relaxed);
     if (wide) {
         atomic_fetch_add_explicit(&d->stat_wide_join, wide, memory_order_relaxed);
         atomic_fetch_add_explicit(&d->stat_wide_slots, wide_slots, memory_order_relaxed);
@@ -1230,13 +1309,17 @@ static void maybe_log_stats(Device* d, uint64_t now) {
     uint64_t pools = atomic_exchange_explicit(&d->stat_pool_bypass, 0, memory_order_relaxed);
     uint64_t wide = atomic_exchange_explicit(&d->stat_wide_join, 0, memory_order_relaxed);
     uint64_t slots = atomic_exchange_explicit(&d->stat_wide_slots, 0, memory_order_relaxed);
+    uint64_t tries = atomic_exchange_explicit(&d->stat_waits, 0, memory_order_relaxed);
+    uint64_t ready = atomic_exchange_explicit(&d->stat_ready, 0, memory_order_relaxed);
+    uint64_t pause = atomic_exchange_explicit(&d->stat_pause_ns, 0, memory_order_relaxed);
+    uint64_t joins = atomic_exchange_explicit(&d->stat_wait_joins, 0, memory_order_relaxed);
     for (unsigned i = 0; i < 2; ++i) atomic_store_explicit(&d->slow_compiles[i], 0, memory_order_relaxed);
     say("60s stats: uds=%llu flushes/%llu writes (%.1f ms), submit=%llu (%.1f ms, max %.1f ms), "
         "variants=%llu (prewarm=%llu, %.1f ms, max %.1f ms), fb_cache=%llu hits/%llu misses, "
         "uds_skipped=%llu joined=%llu busy=%llu max=%.1f ms, draw_compile=%.1f ms max=%.1f ms, "
         "no_shader=%llu unknown=%llu retry=%llu recovered=%llu extra_checks=%llu late_recovered=%llu "
         "color_pipes=%llu variant_wait_max=%.1fms driver_compile_max=%.1fms templates=%llu/%llu/%.1fms "
-        "pool_bypass=%llu wide_join=%llu wide_slots=%llu",
+        "pool_bypass=%llu wide_join=%llu wide_slots=%llu uds_wait=%llu/%llu/%.1fms joins_after_wait=%llu",
         (unsigned long long)uf, (unsigned long long)uw, (double)un / 1e6,
         (unsigned long long)sc, (double)sn / 1e6, (double)sm / 1e6,
         (unsigned long long)vc, (unsigned long long)vp, (double)vn / 1e6, (double)vm / 1e6,
@@ -1246,7 +1329,8 @@ static void maybe_log_stats(Device* d, uint64_t now) {
         (unsigned long long)recovered, (unsigned long long)extra, (unsigned long long)late,
         (unsigned long long)colors, wait / 1e6, driver / 1e6,
         (unsigned long long)tc, (unsigned long long)tw, tn / 1e6,
-        (unsigned long long)pools, (unsigned long long)wide, (unsigned long long)slots);
+        (unsigned long long)pools, (unsigned long long)wide, (unsigned long long)slots,
+        (unsigned long long)ready, (unsigned long long)tries, pause / 1e6, (unsigned long long)joins);
 }
 
 static VkResult VKAPI_CALL CreateSemaphore(VkDevice dev, const VkSemaphoreCreateInfo* info,
